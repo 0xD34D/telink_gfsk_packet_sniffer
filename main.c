@@ -70,15 +70,13 @@ static uint8_t rf_rx_buf[RF_RX_BUF_SIZE] __attribute__((aligned(4)));
 typedef enum { MODE_TAG = 0, MODE_BEACON = 1 } sniff_mode_t;
 
 static const uint8_t acc_native_sync[5] = {0xF8, 0x3E, 0x0F, 0x83, 0xE0}; /* 5B native checkin */
-static const uint8_t acc_beacon_sync[4] = {0xB1, 0x36, 0x7C, 0xCA};       /* 4B AP store beacon */
+static const uint8_t acc_beacon_sync[4] = {0x53, 0x3E, 0x6C, 0x8D};       /* 4B AP store beacon */
 
-/* Max accepted length for a direct beacon frame (max-length filter in reg 0x406, NOT a fixed
- * length — shorter frames still complete). Store beacons are 17B (0x11) or 20B (0x14), but this
- * is a packet sniffer: keep generous headroom so anything on this sync word is captured, not
- * filtered. The dma_len gate below is deliberately wide for the same reason. */
+/* Fixed RX capture length written to reg 0x406 in ShockBurst Mode 3.
+ * Telink DMA appends 10 bytes of metadata, so dma_len arrives as BEACON_MAX_LEN + 10. */
 #define BEACON_MAX_LEN 64
 
-static sniff_mode_t current_mode     = MODE_TAG; /* 'm' toggles; boot in tag mode (prior behavior) */
+static sniff_mode_t current_mode     = MODE_TAG; /* 'm' toggles */
 static int16_t  current_500k_chn = 2; /* 2401.0 MHz */
 static uint32_t packet_count     = 0;
 static uint32_t last_rx_tick     = 0;
@@ -155,6 +153,25 @@ static void decode_5x_repetition_range(const uint8_t *in_bytes, uint8_t *out_byt
 /* =========================================================================
  * Packet Processing & Diagnostic Logging
  * ========================================================================= */
+/* CRC-16/CCITT (poly 0x1021), arbitrary seed. Used for the G3 two-stage application CRC. */
+static uint16_t crc16_ccitt(const uint8_t *data, int len, uint16_t seed) {
+    uint16_t c = seed;
+    for (int i = 0; i < len; i++) {
+        c ^= (uint16_t)data[i] << 8;
+        for (int b = 0; b < 8; b++)
+            c = (c & 0x8000) ? (uint16_t)((c << 1) ^ 0x1021) : (uint16_t)(c << 1);
+    }
+    return c;
+}
+
+/* Two-stage app CRC: CRC over frame[0..23] (seed 0), then fold the 4-byte Tag ID
+ * (frame[4..7]); compared against the little-endian value at frame[24..25]. */
+static bool g3_appcrc_ok(const uint8_t *p) {
+    uint16_t s1 = crc16_ccitt(p, 24, 0x0000);
+    uint16_t s2 = crc16_ccitt(&p[4], 4, s1);
+    return p[24] == (uint8_t)(s2 & 0xFF) && p[25] == (uint8_t)(s2 >> 8);
+}
+
 static void process_tag_packet(uint32_t rx_tick) {
     uint32_t dma_len = rf_rx_buf[0] | (rf_rx_buf[1] << 8);
     if (dma_len < 180 || dma_len > 220) {
@@ -211,9 +228,7 @@ static void process_tag_packet(uint32_t rx_tick) {
 
     /* Classification & Opcode Decoding */
     if (ftype == 0x91 || ftype == 0x8A) {
-        /* 0x8A is the same check-in frame as 0x91: the tag's periodic check-in builder
-         * substitutes opcode 0x8A for 0x91 whenever its internal retry-attempt counter
-         * exceeds 8, then resets the counter (silicon 0x1C726-0x1C73A). Same layout. */
+        /* 0x8A is the same check-in frame as 0x91 (a retry variant); same layout. */
         if (ftype == 0x91) {
             printf("  🔼 [UPLINK] 0x91 Tag Check-In (180B 5x-repetition on Ch 2)\n");
         } else {
@@ -221,23 +236,25 @@ static void process_tag_packet(uint32_t rx_tick) {
         }
         printf("     Tag ID : %02X:%02X:%02X:%02X\n", payload[1], payload[2], payload[3], payload[4]);
 
-        /* Bytes 5-7 are the tag-identity struct slot *(0x00843324+6..8), NOT a sequence.
-         * (Silicon: builder at 0x1C5DC/0x1C5E0/0x1C5E4 loads [r5,#6/#7/#8].) The 0x91 frame
-         * carries NO sequence/tier field -- the sequence tier is internal tag state only.
-         * byte5/6 = MAC-suffix hi/lo, byte7 = HW-profile revision. */
+        /* Bytes 5/6 = IEEE MAC suffix, byte 7 = hardware profile. */
         printf("     MAC Suffix: %02X:%02X | HW Rev: 0x%02X\n", payload[5], payload[6], payload[7]);
 
         uint16_t slot_val = payload[9] | ((payload[10] & 0x0F) << 8);
         uint8_t  batt_adc = (payload[10] >> 4) & 0x0F;
         uint8_t  chn_val  = payload[11];
-        uint16_t pan_val  = payload[12] | (payload[13] << 8);
-        /* Model from the 32-bit HW descriptor at bytes 20-23 (uncorrupted by commission). */
+        /* Bytes 12/13 are beacon-timing anchors (RX-timeout / schedule), not the PAN.
+         * The 0x91 check-in carries no PAN; the store beacon (BEACON mode) does. */
+        uint8_t rx_timeout_anchor = payload[12];
+        uint8_t schedule_anchor   = payload[13];
+        /* Model from the 32-bit HW descriptor at bytes 20-23. */
         uint32_t hw_prof = (uint32_t)payload[20] | ((uint32_t)payload[21] << 8) | ((uint32_t)payload[22] << 16) | ((uint32_t)payload[23] << 24);
         const char *model_str = (hw_prof == 0x0C610D49) ? "1.54\" BWRY" :
                                 (hw_prof == 0x0C860DFE || hw_prof == 0x0C5B0D3D) ? "2.66\" BWRY" : "Nebular ESL";
-        printf("     Model: %s (HW %02X %02X %02X %02X) | Slot: %d | Batt: %d/15 | Ch: %d | PAN: 0x%04X\n",
+        printf("     Model: %s (HW %02X %02X %02X %02X) | Slot: %d | Batt: %d/15 | Ch: %d\n",
                model_str, payload[20], payload[21], payload[22], payload[23],
-               slot_val, batt_adc, chn_val, pan_val);
+               slot_val, batt_adc, chn_val);
+        printf("     Beacon-timing anchors: RX-timeout=0x%02X sched=0x%02X  (0x91 carries no PAN; use BEACON mode)\n",
+               rx_timeout_anchor, schedule_anchor);
     } else if (ftype == 0x94) {
         printf("  🔼 [UPLINK] 0x94 Tag Fast-Poll Wakeup / Status ACK\n");
         printf("     Tag ID: %02X:%02X:%02X:%02X | Seq: 0x%02X\n",
@@ -247,14 +264,39 @@ static void process_tag_packet(uint32_t rx_tick) {
         printf("     Tag ID: %02X:%02X:%02X:%02X | Seq: 0x%02X\n",
                payload[1], payload[2], payload[3], payload[4], payload[5]);
     } else if (ftype == 0x52 || ftype == 0x51) {
-        /* 0x52: tag emits a 10x burst after an NFC 0x81 Fast-Bind. 0x51: Fast-Poll
-         * downlink / commission-confirm ACK. Same on-air field layout. */
+        /* 0x52 NFC fast-bind burst / 0x51 fast-poll ACK; same on-air field layout. */
         uint16_t raw_slot = payload[7] | ((payload[8] & 0x0F) << 8);
         uint8_t  raw_chn  = payload[9];
         printf("  🔼 [UPLINK] 0x%02X NFC Fast-Bind %s\n",
                ftype, (ftype == 0x52) ? "Burst" : "ACK");
         printf("     Tag ID: %02X:%02X:%02X:%02X | Seq: 0x%02X | Slot: %d | Ch: %d\n",
                payload[1], payload[2], payload[3], payload[4], payload[5], raw_slot, raw_chn);
+    } else if (ftype == 0x8F || ftype == 0x81 || ftype == 0x82) {
+        /* Gen3 (G3) check-in family: a 26B frame sharing the same 2.4 GHz GenFSK PHY,
+         * 5x-repetition codec and access code, so it arrives on this path. The opcode
+         * encodes the trigger (0x81 autonomous heartbeat, 0x82 variant, 0x8F NFC-triggered),
+         * family marker '>' (0x3E) at payload[19]. Telemetry fields shown raw.
+         *   [0]=opcode  [1..3]=product code  [4..7]=Tag ID  [8..11]=identity/status
+         *   [12..18]=telemetry  [19]='>' marker  [20..23]=trailer  [24..25]=app CRC */
+        const char *g3src = (ftype == 0x81) ? "autonomous heartbeat, ~minutes" :
+                            (ftype == 0x82) ? "variant" : "NFC-triggered";
+        printf("  🔼 [UPLINK/G3] 0x%02X Tag Check-In (%s, 180B 5x-repetition on Ch 2)\n", ftype, g3src);
+        printf("     Tag ID : %02X:%02X:%02X:%02X | Product: '%c%c' v%02X | App CRC: %s\n",
+               payload[4], payload[5], payload[6], payload[7],
+               (payload[1] >= 0x20 && payload[1] < 0x7F) ? payload[1] : '.',
+               (payload[2] >= 0x20 && payload[2] < 0x7F) ? payload[2] : '.', payload[3],
+               g3_appcrc_ok(payload) ? "OK" : "FAIL");
+        printf("     Marker : 0x%02X %s | Status: %02X %02X %02X %02X\n",
+               payload[19], (payload[19] == 0x3E) ? "'>' (G3 OK)" : "(UNEXPECTED!)",
+               payload[8], payload[9], payload[10], payload[11]);
+        printf("     Telemetry: %02X %02X %02X %02X %02X %02X %02X | Trailer: %02X %02X %02X %02X\n",
+               payload[12], payload[13], payload[14], payload[15], payload[16], payload[17], payload[18],
+               payload[20], payload[21], payload[22], payload[23]);
+    } else if (ftype == 0x84 || ftype == 0x86) {
+        /* G3 registration (0x84) / capability (0x86) uplinks; layout differs from the
+         * 0x8F check-in, so identify and raw-dump only. */
+        printf("  🔼 [UPLINK/G3] 0x%02X %s uplink\n",
+               ftype, (ftype == 0x84) ? "Registration" : "Capability");
     } else {
         printf("  📦 [FRAME] Raw Opcode: 0x%02X (Len %dB)\n", ftype, payload_len);
     }
@@ -278,13 +320,11 @@ static void process_tag_packet(uint32_t rx_tick) {
 }
 
 /* =========================================================================
- * AP Store-Beacon Processing (direct, non-5x; 4-byte correlator B1 36 7C CA)
+ * AP Store-Beacon Processing (direct, non-5x; 4-byte correlator)
  * ========================================================================= */
 static void process_beacon_packet(uint32_t rx_tick) {
     uint32_t dma_len = rf_rx_buf[0] | (rf_rx_buf[1] << 8);
-    if (dma_len < 4 || dma_len > BEACON_MAX_LEN) {
-        /* Wide gate on purpose: reject only empty/overlong DMA artifacts, capture everything
-         * else on this sync word (both 17B/20B beacon variants and any other short frame). */
+    if (dma_len < 4 || dma_len > (BEACON_MAX_LEN + 16)) {
         return;
     }
 
@@ -299,17 +339,24 @@ static void process_beacon_packet(uint32_t rx_tick) {
     rf_rx_buffer_reconfig(rf_rx_buf);
     rf_set_rxmode();
 
-    /* Direct frame: the DMA writes the actual length to pkt_copy[0..3], so the on-air
-     * payload begins at pkt_copy[4]. (Offset verified against the tag path's dma_len/RSSI
-     * handling; confirm on the first live beacon capture via the raw HEX line below.) */
     const uint8_t *frame = &pkt_copy[4];
+    const uint8_t *b = frame;
+    bool has_sb_len = false;
+    bool known_beacon = false;
+    uint32_t frame_len = (dma_len > BEACON_MAX_LEN) ? BEACON_MAX_LEN : dma_len;
 
-    /* Byte 0 is the in-band frame length: 0x11 = 17B beacon, 0x14 = 20B beacon (count includes
-     * byte 0 through the trailing CRC). When it's a known beacon length we actually captured,
-     * trust it and show exactly that many bytes; otherwise fall back to the raw DMA length so
-     * unknown/other frames on this sync word are still shown in full. */
-    bool     known_beacon = (frame[0] == 0x11 || frame[0] == 0x14);
-    uint32_t frame_len    = (known_beacon && frame[0] <= dma_len) ? frame[0] : dma_len;
+    if ((frame[0] == 0x12 && frame[1] == 0x14) || (frame[0] == 0x0F && frame[1] == 0x11)) {
+        has_sb_len = true;
+        known_beacon = true;
+        b = &frame[1];
+        frame_len = (uint32_t)frame[0] + 3;
+    } else if (frame[0] == 0x11 || frame[0] == 0x14) {
+        known_beacon = true;
+        frame_len = frame[0];
+    }
+    if (frame_len > BEACON_MAX_LEN) {
+        frame_len = BEACON_MAX_LEN;
+    }
 
     /* Turnaround / Delta T since previous captured frame */
     uint32_t delta_ticks = rx_tick - last_rx_tick;
@@ -333,23 +380,23 @@ static void process_beacon_packet(uint32_t rx_tick) {
         printf("RSSI: %d dBm | CRC: %s\n", (int)rssi_dbm, hw_crc_ok ? "OK" : "CRC_FAIL");
         printf("------------------------------------------------------------\n");
 
-        /* Documented store-beacon layout (CLAUDE.md): byte0=len (0x11/0x14), 1=PAN lo,
-         * 2=epoch/seq, 3=PAN hi, 4=channel, 5..6=schedule offset, 7=target slot,
-         * 9=flags (0x01=update scheduled), 10=cadence tier, 11..14=page bitmask. */
         if (known_beacon) {
-            uint16_t pan_val   = frame[1] | (frame[3] << 8);
-            uint16_t sched_off = frame[5] | (frame[6] << 8);
-            printf("  🏪 [STORE BEACON] %s (%dB) | PAN: 0x%04X | Ch: %d | Seq: 0x%02X\n",
-                   (frame[0] == 0x11) ? "short" : "extended", frame[0],
-                   pan_val, frame[4], frame[2]);
-            printf("     Target Slot: %d | Flags: 0x%02X%s | Cadence: 0x%02X | Sched: %d\n",
-                   frame[7], frame[9], (frame[9] & 0x01) ? " (update scheduled)" : "",
-                   frame[10], sched_off);
-            printf("     Page Bitmask: %02X %02X %02X %02X\n",
-                   frame[11], frame[12], frame[13], frame[14]);
+            uint16_t slot        = (uint16_t)b[2] | ((uint16_t)(b[3] & 0x0F) << 8);
+            uint16_t sched_100us = (uint16_t)b[7] | ((uint16_t)b[8] << 8);
+            if (b[0] == 0x11) {
+                uint16_t pan_val = (uint16_t)b[1] | ((uint16_t)(b[3] & 0xF0) << 4);
+                printf("  🏪 [STORE BEACON] short (0x11%s) | PAN: 0x%04X | Slot: %d | Ch: %d (hw:%d)\n",
+                       has_sb_len ? ", SB-len" : "", pan_val, (int)slot, b[4], b[10]);
+            } else {
+                printf("  🏪 [STORE BEACON] extended (0x14%s) | Slot: %d | Ch: %d (hw:%d) | Cad: 0x%02X\n",
+                       has_sb_len ? ", SB-len" : "", (int)slot, b[4], b[10], b[9]);
+            }
+            printf("     Sched: %u.%u ms (%u x100us) | SubIdx: 0x%02X | TimeoutMult: %u | Cad: 0x%02X\n",
+                   (unsigned)(sched_100us / 10), (unsigned)(sched_100us % 10),
+                   (unsigned)sched_100us, b[5], b[6], b[9]);
         } else {
-            printf("  📦 [FRAME] Beacon sync, unexpected lead byte 0x%02X (Len %dB)\n",
-                   frame[0], (int)frame_len);
+            printf("  📦 [FRAME] Beacon sync, lead byte 0x%02X (Len %dB, dma %dB)\n",
+                   frame[0], (int)frame_len, (int)dma_len);
         }
     }
 
@@ -387,19 +434,34 @@ static void process_packet(uint32_t rx_tick) {
  * User Interaction & Help
  * ========================================================================= */
 static void print_banner(void) {
+    int mhz_int  = 2400 + (current_500k_chn / 2);
+    int mhz_frac = (current_500k_chn & 1) ? 5 : 0;
     printf("\n");
     printf("============================================================\n");
     printf("  🛰️  HANSHOW NEBULAR DEDICATED GFSK RF PACKET SNIFFER\n");
-    printf("  Channel  : 2 (2401.0 MHz, 500 kbps GFSK ShockBurst Mode 3)\n");
+    printf("  Channel  : %d (%d.%d MHz, 500 kbps GFSK ShockBurst Mode 3)\n",
+           (int)current_500k_chn, mhz_int, mhz_frac);
     printf("============================================================\n");
     printf(" Mode       : %s\n",
            current_mode == MODE_TAG
                ? "TAG  (5B sync F8 3E 0F 83 E0, 180B 5x-repetition check-ins)"
-               : "BEACON (4B sync B1 36 7C CA, direct AP store beacons)");
+               : "BEACON (4B sync 53 3E 6C 8D, direct AP store beacons)");
     printf(" Verbose    : %s  ('v' toggles; off = raw HEX line per packet only)\n",
            verbose_output ? "ON" : "OFF");
-    printf(" Commands   : [m] Toggle Mode  [v] Toggle Verbose  [c] Clear Stats  [?] Help\n");
+    printf(" Commands   : [m] Mode  [c <ch>] Channel  [v] Verbose  [x] Clear Stats  [?] Help\n");
     printf("============================================================\n\n");
+}
+
+static bool parse_uint_arg(const char *s, int *out) {
+    while (*s == ' ' || *s == '\t') s++;
+    if (*s < '0' || *s > '9') return false;
+    int val = 0;
+    while (*s >= '0' && *s <= '9') {
+        val = val * 10 + (*s - '0');
+        s++;
+    }
+    *out = val;
+    return true;
 }
 
 #define CMD_BUF_LEN 32
@@ -424,11 +486,29 @@ static void poll_uart_rx(void) {
                     printf("[SNIFFER] Mode -> %s.\n",
                            current_mode == MODE_TAG
                                ? "TAG (F8 3E 0F 83 E0, 5x-repetition check-ins)"
-                               : "BEACON (B1 36 7C CA, direct AP store beacons)");
+                               : "BEACON (53 3E 6C 8D, direct AP store beacons)");
+                } else if (cmd == 'c') {
+                    int ch = -1;
+                    if (parse_uint_arg(&cmd_buf[1], &ch)) {
+                        if (ch >= 0 && ch <= 160) {
+                            current_500k_chn = (int16_t)ch;
+                            set_rx_hardware();
+                            last_rx_tick = clock_time();
+                            printf("[SNIFFER] Channel -> %d (%d.%d MHz).\n",
+                                   ch, 2400 + (ch / 2), (ch & 1) ? 5 : 0);
+                        } else {
+                            printf("[SNIFFER] Invalid channel %d (valid: 0..160).\n", ch);
+                        }
+                    } else {
+                        printf("[SNIFFER] Current channel: %d (%d.%d MHz). Usage: c <0..160>\n",
+                               (int)current_500k_chn,
+                               2400 + (current_500k_chn / 2),
+                               (current_500k_chn & 1) ? 5 : 0);
+                    }
                 } else if (cmd == 'v') {
                     verbose_output = !verbose_output;
                     printf("[SNIFFER] Verbose output %s.\n", verbose_output ? "ON (full decode)" : "OFF (raw HEX only)");
-                } else if (cmd == 'c') {
+                } else if (cmd == 'x') {
                     packet_count = 0;
                     printf("[SNIFFER] Packet counter reset to 0.\n");
                 }

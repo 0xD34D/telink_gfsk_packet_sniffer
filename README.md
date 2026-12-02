@@ -15,7 +15,7 @@ Designed to continuously listen on **Channel 2 (2401.0 MHz, 500 kbps GFSK ShockB
 
   Toggling `m` re-arms the radio with the new correlator and frame length; the mode is shown in the banner (`?`).
 - **Opcode Decoding**: Classifies decoded frame by opcode:
-  - `0x91` - Tag Check-In (telemetry: MAC-suffix + HW revision, model, slot, battery, channel, PAN).
+  - `0x91` - Tag Check-In (telemetry: MAC-suffix + HW revision, model, slot, battery, channel, and the stored beacon-timing anchors). The check-in carries **no PAN** — bytes 12/13 are the RX-timeout (`0x37`) / schedule (`0x99`) anchors. The 12-bit store PAN appears only on the store beacon (BEACON mode).
   - `0x8A` - Tag Check-In retry variant (tag substitutes this for `0x91` when its retry counter exceeds 8; same layout)
   - `0x94` - Fast-Poll Wakeup / Status ACK
   - `0x97` - Session Setup
