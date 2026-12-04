@@ -164,12 +164,26 @@ static uint16_t crc16_ccitt(const uint8_t *data, int len, uint16_t seed) {
     return c;
 }
 
-/* Two-stage app CRC: CRC over frame[0..23] (seed 0), then fold the 4-byte Tag ID
- * (frame[4..7]); compared against the little-endian value at frame[24..25]. */
+/* Two-stage app CRC for G3 frames: CRC over frame[0..23] (seed 0), then fold the
+ * 4-byte Tag ID (frame[4..7]); compared against the little-endian value at frame[24..25]. */
 static bool g3_appcrc_ok(const uint8_t *p) {
     uint16_t s1 = crc16_ccitt(p, 24, 0x0000);
     uint16_t s2 = crc16_ccitt(&p[4], 4, s1);
     return p[24] == (uint8_t)(s2 & 0xFF) && p[25] == (uint8_t)(s2 >> 8);
+}
+
+/* Two-stage app CRC for G4 frames: CRC over frame[0..23] (seed 0), then fold the
+ * 4-byte Tag ID (frame[1..4]); compared against the little-endian value at frame[24..25]. */
+static bool g4_appcrc_ok(const uint8_t *p) {
+    uint16_t s1 = crc16_ccitt(p, 24, 0x0000);
+    uint16_t s2 = crc16_ccitt(&p[1], 4, s1);
+    return p[24] == (uint8_t)(s2 & 0xFF) && p[25] == (uint8_t)(s2 >> 8);
+}
+
+static const char *hw_model_name(uint32_t hw_prof) {
+    if (hw_prof == 0x0C610D49) return "1.54\" BWRY";
+    if (hw_prof == 0x0C860DFE || hw_prof == 0x0C5B0D3D) return "2.66\" BWRY";
+    return "Nebular ESL";
 }
 
 static void process_tag_packet(uint32_t rx_tick) {
@@ -227,50 +241,165 @@ static void process_tag_packet(uint32_t rx_tick) {
     printf("------------------------------------------------------------\n");
 
     /* Classification & Opcode Decoding */
-    if (ftype == 0x91 || ftype == 0x8A) {
-        /* 0x8A is the same check-in frame as 0x91 (a retry variant); same layout. */
-        if (ftype == 0x91) {
-            printf("  🔼 [UPLINK] 0x91 Tag Check-In (180B 5x-repetition on Ch 2)\n");
-        } else {
-            printf("  🔼 [UPLINK] 0x8A Tag Check-In (retry variant: retry counter > 8)\n");
-        }
-        printf("     Tag ID : %02X:%02X:%02X:%02X\n", payload[1], payload[2], payload[3], payload[4]);
-
-        /* Bytes 5/6 = IEEE MAC suffix, byte 7 = hardware profile. */
-        printf("     MAC Suffix: %02X:%02X | HW Rev: 0x%02X\n", payload[5], payload[6], payload[7]);
-
-        uint16_t slot_val = payload[9] | ((payload[10] & 0x0F) << 8);
+    if (ftype == 0x91) {
+        /* Periodic check-in (sent on check-ins 0..8 of each 10-beacon cycle). */
+        uint16_t slot_val = (uint16_t)payload[9] | ((uint16_t)(payload[10] & 0x0F) << 8);
         uint8_t  batt_adc = (payload[10] >> 4) & 0x0F;
-        uint8_t  chn_val  = payload[11];
-        /* Bytes 12/13 are beacon-timing anchors (RX-timeout / schedule), not the PAN.
-         * The 0x91 check-in carries no PAN; the store beacon (BEACON mode) does. */
-        uint8_t rx_timeout_anchor = payload[12];
-        uint8_t schedule_anchor   = payload[13];
-        /* Model from the 32-bit HW descriptor at bytes 20-23. */
-        uint32_t hw_prof = (uint32_t)payload[20] | ((uint32_t)payload[21] << 8) | ((uint32_t)payload[22] << 16) | ((uint32_t)payload[23] << 24);
-        const char *model_str = (hw_prof == 0x0C610D49) ? "1.54\" BWRY" :
-                                (hw_prof == 0x0C860DFE || hw_prof == 0x0C5B0D3D) ? "2.66\" BWRY" : "Nebular ESL";
-        printf("     Model: %s (HW %02X %02X %02X %02X) | Slot: %d | Batt: %d/15 | Ch: %d\n",
-               model_str, payload[20], payload[21], payload[22], payload[23],
-               slot_val, batt_adc, chn_val);
-        printf("     Beacon-timing anchors: RX-timeout=0x%02X sched=0x%02X  (0x91 carries no PAN; use BEACON mode)\n",
-               rx_timeout_anchor, schedule_anchor);
+        uint32_t hw_prof  = (uint32_t)payload[20] | ((uint32_t)payload[21] << 8) |
+                            ((uint32_t)payload[22] << 16) | ((uint32_t)payload[23] << 24);
+        printf("  🔼 [UPLINK] 0x91 Tag Check-In\n");
+        printf("     Tag ID : %02X:%02X:%02X:%02X | GW: %02X:%02X:%02X | State: 0x%02X | App CRC: %s\n",
+               payload[1], payload[2], payload[3], payload[4],
+               payload[5], payload[6], payload[7], payload[8],
+               g4_appcrc_ok(payload) ? "OK" : "FAIL");
+        printf("     Model  : %s (%02X %02X %02X %02X) | Slot: %u | Batt: %u/15 | Ch: %u\n",
+               hw_model_name(hw_prof), payload[20], payload[21], payload[22], payload[23],
+               (unsigned)slot_val, (unsigned)batt_adc, (unsigned)payload[11]);
+        printf("     BcnCh  : %u | MaskIdx: %u | Temp: %d C | Build: 0x%02X | Mark: '%c' | FW: %02X %02X %02X\n",
+               (unsigned)payload[12], (unsigned)payload[13], (int)(int8_t)payload[14], payload[15],
+               (payload[16] >= 0x20 && payload[16] < 0x7F) ? payload[16] : '.',
+               payload[17], payload[18], payload[19]);
+    } else if (ftype == 0x8A) {
+        /* Periodic diagnostic check-in (sent every 10th check-in instead of 0x91). */
+        printf("  🔼 [UPLINK] 0x8A Periodic Diagnostic Check-In\n");
+        printf("     Tag ID : %02X:%02X:%02X:%02X | App CRC: %s\n",
+               payload[1], payload[2], payload[3], payload[4],
+               g4_appcrc_ok(payload) ? "OK" : "FAIL");
+        if (payload[6] == 0xFF) {
+            printf("     BcnRSSI: unsynced | OTALoss: %u%% | LastErr: 0x%02X | Temp: %d C | Resyncs: %u\n",
+                   (unsigned)payload[7], payload[8], (int)(int8_t)payload[9], (unsigned)payload[10]);
+        } else {
+            printf("     BcnRSSI: -%u dBm | OTALoss: %u%% | LastErr: 0x%02X | Temp: %d C | Resyncs: %u\n",
+                   (unsigned)payload[6], (unsigned)payload[7], payload[8],
+                   (int)(int8_t)payload[9], (unsigned)payload[10]);
+        }
+    } else if (ftype == 0x93 || ftype == 0x96 || ftype == 0x99) {
+        /* Association (0x93), re-association (0x96), and roaming (0x99) requests. */
+        const char *kind = (ftype == 0x93) ? "Association Request" :
+                           (ftype == 0x96) ? "Re-Association Request" : "Roaming Request";
+        uint16_t slot_val = (uint16_t)payload[6] | ((uint16_t)(payload[7] & 0x0F) << 8);
+        uint8_t  batt_adc = (payload[7] >> 5) & 0x07;
+        uint32_t hw_prof  = (uint32_t)payload[17] | ((uint32_t)payload[18] << 8) |
+                            ((uint32_t)payload[19] << 16) | ((uint32_t)payload[20] << 24);
+        printf("  🔼 [UPLINK] 0x%02X %s\n", ftype, kind);
+        printf("     Tag ID : %02X:%02X:%02X:%02X | Seq: 0x%02X | Slot: %u | Batt: %u/7 | Ch: %u | App CRC: %s\n",
+               payload[1], payload[2], payload[3], payload[4], payload[5],
+               (unsigned)slot_val, (unsigned)batt_adc, (unsigned)payload[8],
+               g4_appcrc_ok(payload) ? "OK" : "FAIL");
+        printf("     State  : 0x%02X | Aux: %02X %02X | GW: %02X:%02X:%02X | BcnCh: %u | MaskIdx: %u\n",
+               payload[9], payload[10], payload[11],
+               payload[12], payload[13], payload[14], (unsigned)payload[15], (unsigned)payload[16]);
+        printf("     Model  : %s (%02X %02X %02X %02X) | FW: %02X %02X %02X\n",
+               hw_model_name(hw_prof), payload[17], payload[18], payload[19], payload[20],
+               payload[21], payload[22], payload[23]);
     } else if (ftype == 0x94) {
-        printf("  🔼 [UPLINK] 0x94 Tag Fast-Poll Wakeup / Status ACK\n");
-        printf("     Tag ID: %02X:%02X:%02X:%02X | Seq: 0x%02X\n",
-               payload[1], payload[2], payload[3], payload[4], payload[5]);
+        /* Fast-poll / association status uplink. */
+        uint16_t slot_val = (uint16_t)payload[6] | ((uint16_t)(payload[7] & 0x0F) << 8);
+        uint8_t  batt_adc = (payload[7] >> 4) & 0x0F;
+        printf("  🔼 [UPLINK] 0x94 Fast-Poll / Assoc Status\n");
+        printf("     Tag ID : %02X:%02X:%02X:%02X | Seq: 0x%02X | Slot: %u | Batt: %u/15 | Ch: %u | App CRC: %s\n",
+               payload[1], payload[2], payload[3], payload[4], payload[5],
+               (unsigned)slot_val, (unsigned)batt_adc, (unsigned)payload[8],
+               g4_appcrc_ok(payload) ? "OK" : "FAIL");
+        printf("     State  : 0x%02X | Flags: 0x%02X | BCD ID: %02X%02X%02X%02X | GW: %02X:%02X:%02X:%02X\n",
+               payload[9], payload[10],
+               payload[11], payload[12], payload[13], payload[14],
+               payload[15], payload[16], payload[17], payload[18]);
+        printf("     BcnCh  : %u | MaskIdx: %u | Mark: %02X %02X\n",
+               (unsigned)payload[19], (unsigned)payload[20], payload[21], payload[22]);
     } else if (ftype == 0x97) {
-        printf("  🔼 [UPLINK] 0x97 Session Setup\n");
-        printf("     Tag ID: %02X:%02X:%02X:%02X | Seq: 0x%02X\n",
-               payload[1], payload[2], payload[3], payload[4], payload[5]);
-    } else if (ftype == 0x52 || ftype == 0x51) {
-        /* 0x52 NFC fast-bind burst / 0x51 fast-poll ACK; same on-air field layout. */
-        uint16_t raw_slot = payload[7] | ((payload[8] & 0x0F) << 8);
-        uint8_t  raw_chn  = payload[9];
-        printf("  🔼 [UPLINK] 0x%02X NFC Fast-Bind %s\n",
-               ftype, (ftype == 0x52) ? "Burst" : "ACK");
-        printf("     Tag ID: %02X:%02X:%02X:%02X | Seq: 0x%02X | Slot: %d | Ch: %d\n",
-               payload[1], payload[2], payload[3], payload[4], payload[5], raw_slot, raw_chn);
+        /* Sync / retry uplink. */
+        uint16_t slot_val = (uint16_t)payload[6] | ((uint16_t)(payload[7] & 0x0F) << 8);
+        uint8_t  batt_adc = (payload[7] >> 5) & 0x07;
+        uint32_t hw_prof  = (uint32_t)payload[16] | ((uint32_t)payload[17] << 8) |
+                            ((uint32_t)payload[18] << 16) | ((uint32_t)payload[19] << 24);
+        printf("  🔼 [UPLINK] 0x97 Sync / Retry Request\n");
+        printf("     Tag ID : %02X:%02X:%02X:%02X | Seq: 0x%02X | Slot: %u | Batt: %u/7 | Ch: %u | App CRC: %s\n",
+               payload[1], payload[2], payload[3], payload[4], payload[5],
+               (unsigned)slot_val, (unsigned)batt_adc, (unsigned)payload[8],
+               g4_appcrc_ok(payload) ? "OK" : "FAIL");
+        printf("     State  : 0x%02X | Aux: 0x%02X | GW: %02X:%02X:%02X | BcnCh: %u | MaskIdx: %u | Sync: %u\n",
+               payload[9], payload[10], payload[11], payload[12], payload[13],
+               (unsigned)payload[14], (unsigned)payload[15], (unsigned)payload[23]);
+        printf("     Model  : %s (%02X %02X %02X %02X) | FW: %02X %02X %02X\n",
+               hw_model_name(hw_prof), payload[16], payload[17], payload[18], payload[19],
+               payload[20], payload[21], payload[22]);
+    } else if (ftype == 0x98) {
+        /* Neighbor / channel report uplink. */
+        uint16_t slot_val = (uint16_t)payload[6] | ((uint16_t)(payload[7] & 0x0F) << 8);
+        uint16_t tgt_slot = (uint16_t)payload[10] | ((uint16_t)(payload[11] & 0x0F) << 8);
+        printf("  🔼 [UPLINK] 0x98 Neighbor / Channel Report\n");
+        printf("     Tag ID : %02X:%02X:%02X:%02X | Seq: 0x%02X | Slot: %u | Ch: %u | State: 0x%02X | App CRC: %s\n",
+               payload[1], payload[2], payload[3], payload[4], payload[5],
+               (unsigned)slot_val, (unsigned)payload[8], payload[9],
+               g4_appcrc_ok(payload) ? "OK" : "FAIL");
+        printf("     Target : Slot %u | Ch %u\n", (unsigned)tgt_slot, (unsigned)payload[12]);
+    } else if (ftype == 0x51 || ftype == 0x52) {
+        /* Event / status / NFC fast-bind uplink (0x51 = strict sync, 0x52 = standard). */
+        uint16_t raw_slot = (uint16_t)payload[7] | ((uint16_t)(payload[8] & 0x0F) << 8);
+        uint8_t  batt_adc = (payload[8] >> 4) & 0x0F;
+        uint8_t  subtype  = payload[10];
+        const char *sub_str = (subtype == 0x03) ? "Task Status" :
+                              (subtype == 0x04) ? "Battery Report" :
+                              (subtype == 0x06) ? "OTA Missing-Chunk Report" :
+                              (subtype == 0x08) ? "Event Status 0x08" :
+                              (subtype == 0x09) ? "Event Status 0x09" :
+                              (subtype == 0x0C) ? "State Event" :
+                              (subtype == 0x81) ? "NFC Fast-Bind (payload)" :
+                              (subtype == 0x82) ? "NFC Fast-Bind (short)" : "Unknown Subtype";
+        printf("  🔼 [UPLINK] 0x%02X %s (Sub 0x%02X)\n", ftype, sub_str, subtype);
+        printf("     Tag ID : %02X:%02X:%02X:%02X | Seq: 0x%02X | State: 0x%02X | Slot: %u | Batt: %u/15 | Ch: %u | App CRC: %s\n",
+               payload[1], payload[2], payload[3], payload[4], payload[5], payload[6],
+               (unsigned)raw_slot, (unsigned)batt_adc, (unsigned)payload[9],
+               g4_appcrc_ok(payload) ? "OK" : "FAIL");
+        if (subtype == 0x03) {
+            printf("     Status : Code 0x%02X | Detail 0x%02X\n", payload[11], payload[12]);
+        } else if (subtype == 0x04) {
+            printf("     Battery: ADC 0x%02X (%u)\n", payload[11], (unsigned)payload[11]);
+        } else if (subtype == 0x06) {
+            uint16_t start_idx = (uint16_t)payload[12] | ((uint16_t)payload[13] << 8);
+            uint16_t end_idx   = (uint16_t)payload[14] | ((uint16_t)payload[15] << 8);
+            printf("     OTA    : Sess 0x%02X | Range %u..%u | Mask: %02X %02X %02X %02X %02X %02X %02X %02X\n",
+                   payload[11], (unsigned)start_idx, (unsigned)end_idx,
+                   payload[16], payload[17], payload[18], payload[19],
+                   payload[20], payload[21], payload[22], payload[23]);
+        } else if (subtype == 0x08 || subtype == 0x09) {
+            uint16_t param = (uint16_t)payload[11] | ((uint16_t)payload[12] << 8);
+            printf("     Event  : Param 0x%04X (%u) | Flag 0x%02X\n",
+                   (unsigned)param, (unsigned)param, payload[13]);
+        } else if (subtype == 0x0C) {
+            printf("     Event  : Value 0x%02X\n", payload[13]);
+        } else if (subtype == 0x81 || subtype == 0x82) {
+            printf("     Bind   : Session %02X %02X", payload[11], payload[12]);
+            if (subtype == 0x81) {
+                printf(" | Data: %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X",
+                       payload[13], payload[14], payload[15], payload[16],
+                       payload[17], payload[18], payload[19], payload[20],
+                       payload[21], payload[22], payload[23]);
+            }
+            printf("\n");
+        }
+    } else if (ftype == 0x70 || ftype == 0x71) {
+        /* Diagnostic / flash-readback upload request (0x70) and ACK (0x71). */
+        uint16_t slot_val = (uint16_t)payload[19] | ((uint16_t)(payload[20] & 0x0F) << 8);
+        uint8_t  batt_adc = (payload[20] >> 4) & 0x0F;
+        uint16_t data_len = (uint16_t)payload[12] | ((uint16_t)payload[13] << 8);
+        printf("  🔼 [UPLINK] 0x%02X Upload %s\n",
+               ftype, (ftype == 0x70) ? "Request" : "ACK");
+        printf("     Tag ID : %02X:%02X:%02X:%02X | Seq: 0x%02X | Slot: %u | Batt: %u/15 | Ch: %u | App CRC: %s\n",
+               payload[1], payload[2], payload[3], payload[4], payload[5],
+               (unsigned)slot_val, (unsigned)batt_adc, (unsigned)payload[21],
+               g4_appcrc_ok(payload) ? "OK" : "FAIL");
+        if (ftype == 0x70) {
+            printf("     Upload : DataCh %u | Type 0x%02X | Len %u | Key %02X %02X %02X %02X\n",
+                   (unsigned)payload[6], payload[7], (unsigned)data_len,
+                   payload[15], payload[16], payload[17], payload[18]);
+        } else {
+            printf("     Upload : DataCh %u | St 0x%02X | Slot/Type %02X %02X | Off %02X %02X | Len %u | Flg 0x%02X | Key %02X %02X %02X %02X\n",
+                   (unsigned)payload[6], payload[7], payload[8], payload[9],
+                   payload[10], payload[11], (unsigned)data_len, payload[14],
+                   payload[15], payload[16], payload[17], payload[18]);
+        }
     } else if (ftype == 0x8F || ftype == 0x81 || ftype == 0x82) {
         /* Gen3 (G3) check-in family: a 26B frame sharing the same 2.4 GHz GenFSK PHY,
          * 5x-repetition codec and access code, so it arrives on this path. The opcode
