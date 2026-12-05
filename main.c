@@ -40,19 +40,24 @@ static void led_init(void) {
 /* =========================================================================
  * UART Low-Level Functions (921600 8N1 on PB1 TX, PA0 RX)
  * ========================================================================= */
+#define UART_RX_DMA_BUF_LEN 64
+__attribute__((aligned(4))) static uint8_t uart_rx_dma_buf[UART_RX_DMA_BUF_LEN];
+
 static void uart_init_sniffer(void) {
     gpio_set_func(UART_TXD, AS_UART);
     gpio_set_func(UART_RXD, AS_GPIO);
     gpio_set_input_en(UART_RXD, 1);
     gpio_set_output_en(UART_RXD, 0);
 
+    uart_recbuff_init(uart_rx_dma_buf, sizeof(uart_rx_dma_buf));
     uart_gpio_set(UART_TX_PB1, UART_RX_PA0);
 
     /* 921600 baud @ 24MHz sys_clk: (div+1)*(bwpc+1) = 2*13 = 26 -> 923077 baud (+0.16%) */
     uart_reset();
     uart_init(1, 12, PARITY_NONE, STOP_BIT_ONE);
 
-    uart_dma_enable(0, 1); /* TX via DMA (see printf_uart.c); RX stays polled (uart_ndma_read_byte()) */
+    uart_dma_enable(1, 1); /* TX and RX via hardware DMA */
+    dma_chn_irq_status_clr(FLD_DMA_CHN_UART_RX);
     irq_disable_type(FLD_IRQ_UART_EN);
 
     sleep_us(10000);
@@ -84,7 +89,8 @@ static bool     verbose_output   = true;  /* 'v' toggles. Off => raw HEX line pe
 
 static void set_rx_hardware(void) {
     rf_set_tx_rx_off();
-    rf_trx_state_set(RF_MODE_RX, 0);
+    rf_trx_state_set(RF_MODE_RX, (signed char)(current_500k_chn / 2));
+    write_reg8(0xf02, 0x45);
     rf_set_channel_500k(current_500k_chn, 0);
 
     /* ShockBurst 500 kbps Mode 3 */
@@ -115,6 +121,7 @@ static void set_rx_hardware(void) {
     rf_rx_buf[0] = 0;
     rf_rx_buf[1] = 0;
     rf_rx_buffer_reconfig(rf_rx_buf);
+    rf_rx_finish_clear_flag();
     rf_set_rxmode();
 }
 
@@ -208,6 +215,7 @@ static void process_tag_packet(uint32_t rx_tick) {
     rf_rx_buf[0] = 0;
     rf_rx_buf[1] = 0;
     rf_rx_buffer_reconfig(rf_rx_buf);
+    rf_rx_finish_clear_flag();
     rf_set_rxmode();
 
     uint8_t ftype = payload[0];
@@ -466,6 +474,7 @@ static void process_beacon_packet(uint32_t rx_tick) {
     rf_rx_buf[0] = 0;
     rf_rx_buf[1] = 0;
     rf_rx_buffer_reconfig(rf_rx_buf);
+    rf_rx_finish_clear_flag();
     rf_set_rxmode();
 
     const uint8_t *frame = &pkt_copy[4];
@@ -593,56 +602,78 @@ static bool parse_uint_arg(const char *s, int *out) {
     return true;
 }
 
-#define CMD_BUF_LEN 32
+#define CMD_BUF_LEN 48
 static char cmd_buf[CMD_BUF_LEN];
 static uint8_t cmd_idx = 0;
 
-static void poll_uart_rx(void) {
-    uint8_t count = reg_uart_buf_cnt & FLD_UART_RX_BUF_CNT;
-    while (count--) {
-        uint8_t byte = uart_ndma_read_byte();
-        if (byte == '\r' || byte == '\n') {
-            if (cmd_idx > 0) {
-                cmd_buf[cmd_idx] = '\0';
-                char cmd = cmd_buf[0];
+static void dispatch_cmd_line(void) {
+    cmd_buf[cmd_idx] = '\0';
+    char cmd = cmd_buf[0];
 
-                if (cmd == '?' || cmd == 'h') {
-                    print_banner();
-                } else if (cmd == 'm') {
-                    current_mode = (current_mode == MODE_TAG) ? MODE_BEACON : MODE_TAG;
-                    set_rx_hardware();        /* re-arm radio with the new correlator/length */
-                    last_rx_tick = clock_time(); /* avoid a bogus Δt on the first new-mode packet */
-                    printf("[SNIFFER] Mode -> %s.\n",
-                           current_mode == MODE_TAG
-                               ? "TAG (F8 3E 0F 83 E0, 5x-repetition check-ins)"
-                               : "BEACON (53 3E 6C 8D, direct AP store beacons)");
-                } else if (cmd == 'c') {
-                    int ch = -1;
-                    if (parse_uint_arg(&cmd_buf[1], &ch)) {
-                        if (ch >= 0 && ch <= 160) {
-                            current_500k_chn = (int16_t)ch;
-                            set_rx_hardware();
-                            last_rx_tick = clock_time();
-                            printf("[SNIFFER] Channel -> %d (%d.%d MHz).\n",
-                                   ch, 2400 + (ch / 2), (ch & 1) ? 5 : 0);
-                        } else {
-                            printf("[SNIFFER] Invalid channel %d (valid: 0..160).\n", ch);
-                        }
-                    } else {
-                        printf("[SNIFFER] Current channel: %d (%d.%d MHz). Usage: c <0..160>\n",
-                               (int)current_500k_chn,
-                               2400 + (current_500k_chn / 2),
-                               (current_500k_chn & 1) ? 5 : 0);
-                    }
-                } else if (cmd == 'v') {
-                    verbose_output = !verbose_output;
-                    printf("[SNIFFER] Verbose output %s.\n", verbose_output ? "ON (full decode)" : "OFF (raw HEX only)");
-                } else if (cmd == 'x') {
-                    packet_count = 0;
-                    printf("[SNIFFER] Packet counter reset to 0.\n");
-                }
-                cmd_idx = 0;
+    if (cmd == '?' || cmd == 'h') {
+        print_banner();
+    } else if (cmd == 'm') {
+        current_mode = (current_mode == MODE_TAG) ? MODE_BEACON : MODE_TAG;
+        set_rx_hardware();        /* re-arm radio with the new correlator/length */
+        last_rx_tick = clock_time(); /* avoid a bogus Δt on the first new-mode packet */
+        printf("[SNIFFER] Mode -> %s.\n",
+               current_mode == MODE_TAG
+                   ? "TAG (F8 3E 0F 83 E0, 5x-repetition check-ins)"
+                   : "BEACON (53 3E 6C 8D, direct AP store beacons)");
+    } else if (cmd == 'c') {
+        int ch = -1;
+        if (parse_uint_arg(&cmd_buf[1], &ch)) {
+            if (ch >= 0 && ch <= 160) {
+                current_500k_chn = (int16_t)ch;
+                set_rx_hardware();
+                last_rx_tick = clock_time();
+                printf("[SNIFFER] Channel -> %d (%d.%d MHz).\n",
+                       ch, 2400 + (ch / 2), (ch & 1) ? 5 : 0);
+            } else {
+                printf("[SNIFFER] Invalid channel %d (valid: 0..160).\n", ch);
             }
+        } else {
+            printf("[SNIFFER] Current channel: %d (%d.%d MHz). Usage: c <0..160>\n",
+                   (int)current_500k_chn,
+                   2400 + (current_500k_chn / 2),
+                   (current_500k_chn & 1) ? 5 : 0);
+        }
+    } else if (cmd == 'v') {
+        verbose_output = !verbose_output;
+        printf("[SNIFFER] Verbose output %s.\n", verbose_output ? "ON (full decode)" : "OFF (raw HEX only)");
+    } else if (cmd == 'x') {
+        packet_count = 0;
+        printf("[SNIFFER] Packet counter reset to 0.\n");
+    }
+    cmd_idx = 0;
+}
+
+static void poll_uart_rx(void) {
+    if (uart_is_parity_error()) {
+        uart_clear_parity_error();
+    }
+    if (!(dma_chn_irq_status_get() & FLD_DMA_CHN_UART_RX)) {
+        return;
+    }
+
+    uint32_t len = (uint32_t)uart_rx_dma_buf[0] |
+                   ((uint32_t)uart_rx_dma_buf[1] << 8) |
+                   ((uint32_t)uart_rx_dma_buf[2] << 16) |
+                   ((uint32_t)uart_rx_dma_buf[3] << 24);
+    if (len > (UART_RX_DMA_BUF_LEN - 4)) {
+        len = UART_RX_DMA_BUF_LEN - 4;
+    }
+
+    uint8_t tmp[UART_RX_DMA_BUF_LEN - 4];
+    memcpy(tmp, &uart_rx_dma_buf[4], len);
+    dma_chn_irq_status_clr(FLD_DMA_CHN_UART_RX);
+
+    for (uint32_t i = 0; i < len; i++) {
+        uint8_t byte = tmp[i];
+        if (byte == '\r' || byte == '\n') {
+            if (cmd_idx > 0) dispatch_cmd_line();
+        } else if (byte == '\b' || byte == 0x7F) {
+            if (cmd_idx > 0) cmd_idx--;
         } else if (cmd_idx < (CMD_BUF_LEN - 1) && byte >= 0x20) {
             cmd_buf[cmd_idx++] = (char)byte;
         }
@@ -686,6 +717,7 @@ int main(void) {
                 rf_rx_buf[0] = 0;
                 rf_rx_buf[1] = 0;
                 rf_rx_buffer_reconfig(rf_rx_buf);
+                rf_set_rxmode();
             }
         }
 
