@@ -1,5 +1,5 @@
 /*
- * printf_uart.c -- minimal printf() targeting this board's hardware UART.
+ * printf_uart.c -- minimal DMA-backed UART output for TLSR8258.
  */
 
 #include "driver.h"
@@ -10,11 +10,25 @@
 #endif
 #include "printf_uart.h"
 
-#define UART_TX_DMA_MAX 512
+#define UART_TX_DMA_MAX 640
 
 __attribute__((aligned(4))) static unsigned char uart_tx_buf[2][4 + UART_TX_DMA_MAX];
 static unsigned char uart_tx_cur = 0;
 static unsigned int uart_tx_pos = 0;
+
+static void flush_tx_buf(unsigned int len)
+{
+    if (len == 0) {
+        return;
+    }
+    unsigned char *buf = uart_tx_buf[uart_tx_cur];
+    buf[0] = (unsigned char)(len & 0xFF);
+    buf[1] = (unsigned char)((len >> 8) & 0xFF);
+    buf[2] = 0;
+    buf[3] = 0;
+    uart_send_dma(buf);
+    uart_tx_cur ^= 1;
+}
 
 static void putc_uart(char c)
 {
@@ -62,14 +76,28 @@ static int print_int(int val, int width, int zero_pad)
     return print_uint((unsigned int)val, 10, 0, width, zero_pad);
 }
 
+void uart_write_line(const char *s, unsigned int len)
+{
+    while (!(reg_uart_status1 & FLD_UART_TX_DONE));
+    unsigned char *dst = &uart_tx_buf[uart_tx_cur][4];
+    unsigned int max_payload = UART_TX_DMA_MAX - 2;
+    if (len > max_payload) {
+        len = max_payload;
+    }
+    for (unsigned int i = 0; i < len; i++) {
+        dst[i] = (unsigned char)s[i];
+    }
+    dst[len++] = '\r';
+    dst[len++] = '\n';
+    flush_tx_buf(len);
+}
+
 int printf(const char *fmt, ...)
 {
     va_list args;
     va_start(args, fmt);
     int count = 0;
 
-    /* This slot was last used two calls ago (ping-pong) -- wait only if
-     * that transfer is somehow still running. */
     while (!(reg_uart_status1 & FLD_UART_TX_DONE));
     uart_tx_pos = 0;
 
@@ -132,14 +160,6 @@ int printf(const char *fmt, ...)
 
 done:
     va_end(args);
-
-    unsigned char *buf = uart_tx_buf[uart_tx_cur];
-    buf[0] = (unsigned char)uart_tx_pos;
-    buf[1] = 0;
-    buf[2] = 0;
-    buf[3] = 0;
-    uart_send_dma(buf);
-    uart_tx_cur ^= 1;
-
+    flush_tx_buf(uart_tx_pos);
     return count;
 }

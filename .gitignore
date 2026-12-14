@@ -17,3 +17,11 @@
 *.sym
 *.elf
 *.bin
+
+# python
+__pycache__/
+*.pyc
+
+# capture logs
+*.log
+*.jsonl
