@@ -1,0 +1,27 @@
+# editors/ides
+.cproject
+.dep/
+.project
+.settings/
+.vscode/
+
+# files being edited
+*~
+
+# make and build files
+*.lst
+*.o
+*.eep
+*.lss
+*.map
+*.sym
+*.elf
+*.bin
+
+# python
+__pycache__/
+*.pyc
+
+# capture logs
+*.log
+*.jsonl
