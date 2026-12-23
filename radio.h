@@ -30,8 +30,9 @@ typedef struct {
     sniffer_rate_t     rate;
     int16_t            ch;        /* -1 = unset; 0..160 => 2400.0 + ch * 0.5 MHz */
     uint8_t            sync[5];   /* Raw Telink register order (0x408..0x40C) */
-    uint8_t            sync_len;  /* 0 = unset, 4 or 5 */
-    uint8_t            thresh;    /* Correlator threshold bits (16..40) */
+    uint8_t            sync_len;  /* 0 = unset, 2..5 */
+    uint8_t            thresh;    /* Correlator threshold bits (8..40) */
+    uint8_t            preamble_len; /* Preamble bytes (1..16, default 4; 1 for Nordic) */
     sniffer_len_mode_t len_mode;
     uint16_t           len_param; /* Max len for hdr1, exact len for raw (1..240) */
     bool               pn;        /* Hardware whitening enable (default false) */

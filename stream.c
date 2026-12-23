@@ -59,7 +59,7 @@ void stream_emit_cfg(const sniffer_cfg_t *cfg)
 {
     char sync_hex[12];
     unsigned int spos = 0;
-    if (cfg->sync_len == 4 || cfg->sync_len == 5) {
+    if (cfg->sync_len >= 2 && cfg->sync_len <= 5) {
         spos = append_hex(sync_hex, 0, sizeof(sync_hex) - 1, cfg->sync, cfg->sync_len);
     }
     sync_hex[spos] = '\0';
@@ -72,7 +72,7 @@ void stream_emit_cfg(const sniffer_cfg_t *cfg)
             int mhz_frac = (cfg->ch & 1) ? 5 : 0;
             printf("{\"type\":\"cfg\",\"active\":%s,\"rate\":\"%s\",\"freq_mhz\":%d.%d,"
                    "\"ch\":%d,\"sync\":\"%s\",\"len_mode\":\"%s\",\"len\":%u,"
-                   "\"thresh\":%u,\"pn\":%s,\"drops\":%u}\n",
+                   "\"preamble\":%u,\"thresh\":%u,\"pn\":%s,\"drops\":%u}\n",
                    cfg->active ? "true" : "false",
                    radio_rate_str(cfg->rate),
                    mhz_int, mhz_frac,
@@ -80,18 +80,20 @@ void stream_emit_cfg(const sniffer_cfg_t *cfg)
                    sync_hex,
                    radio_len_mode_str(cfg->len_mode),
                    (unsigned)(cfg->len_mode == LEN_MODE_VAR ? 0 : cfg->len_param),
+                   (unsigned)cfg->preamble_len,
                    (unsigned)cfg->thresh,
                    cfg->pn ? "true" : "false",
                    (unsigned)drops);
         } else {
             printf("{\"type\":\"cfg\",\"active\":%s,\"rate\":\"%s\",\"freq_mhz\":null,"
                    "\"ch\":null,\"sync\":\"%s\",\"len_mode\":\"%s\",\"len\":%u,"
-                   "\"thresh\":%u,\"pn\":%s,\"drops\":%u}\n",
+                   "\"preamble\":%u,\"thresh\":%u,\"pn\":%s,\"drops\":%u}\n",
                    cfg->active ? "true" : "false",
                    radio_rate_str(cfg->rate),
                    sync_hex,
                    radio_len_mode_str(cfg->len_mode),
                    (unsigned)(cfg->len_mode == LEN_MODE_VAR ? 0 : cfg->len_param),
+                   (unsigned)cfg->preamble_len,
                    (unsigned)cfg->thresh,
                    cfg->pn ? "true" : "false",
                    (unsigned)drops);
@@ -100,7 +102,7 @@ void stream_emit_cfg(const sniffer_cfg_t *cfg)
         if (cfg->ch >= 0) {
             int mhz_int  = 2400 + (cfg->ch / 2);
             int mhz_frac = (cfg->ch & 1) ? 5 : 0;
-            printf("# CFG active=%d rate=%s freq=%d.%d ch=%d sync=%s len=%s:%u thresh=%u pn=%s drops=%u\n",
+            printf("# CFG active=%d rate=%s freq=%d.%d ch=%d sync=%s len=%s:%u pre=%u thresh=%u pn=%s drops=%u\n",
                    cfg->active ? 1 : 0,
                    radio_rate_str(cfg->rate),
                    mhz_int, mhz_frac,
@@ -108,16 +110,18 @@ void stream_emit_cfg(const sniffer_cfg_t *cfg)
                    spos ? sync_hex : "unset",
                    radio_len_mode_str(cfg->len_mode),
                    (unsigned)(cfg->len_mode == LEN_MODE_VAR ? 0 : cfg->len_param),
+                   (unsigned)cfg->preamble_len,
                    (unsigned)cfg->thresh,
                    cfg->pn ? "on" : "off",
                    (unsigned)drops);
         } else {
-            printf("# CFG active=%d rate=%s freq=unset ch=unset sync=%s len=%s:%u thresh=%u pn=%s drops=%u\n",
+            printf("# CFG active=%d rate=%s freq=unset ch=unset sync=%s len=%s:%u pre=%u thresh=%u pn=%s drops=%u\n",
                    cfg->active ? 1 : 0,
                    radio_rate_str(cfg->rate),
                    spos ? sync_hex : "unset",
                    radio_len_mode_str(cfg->len_mode),
                    (unsigned)(cfg->len_mode == LEN_MODE_VAR ? 0 : cfg->len_param),
+                   (unsigned)cfg->preamble_len,
                    (unsigned)cfg->thresh,
                    cfg->pn ? "on" : "off",
                    (unsigned)drops);
@@ -223,8 +227,8 @@ void stream_emit_err(const sniffer_cfg_t *cfg, const char *msg)
 void stream_emit_help(const sniffer_cfg_t *cfg)
 {
     stream_emit_info(cfg, "Commands: rate <250k|500k|1m|2m> | ch <0..160> | freq <2400..2480[.5]>");
-    stream_emit_info(cfg, "          sync [msb] <8|10 hex> | len <var|hdr1 [max]|raw <1..240>>");
-    stream_emit_info(cfg, "          thresh <16..40> | pn <on|off> | fmt <json|text>");
+    stream_emit_info(cfg, "          sync [msb] <4|6|8|10 hex> | len <var|hdr1 [max]|raw <1..240>>");
+    stream_emit_info(cfg, "          mode <telink|nordic|esb> | preamble <1..16> | thresh <8..40> | pn <on|off> | fmt <json|text>");
     stream_emit_info(cfg, "          sweep <s_ch> <e_ch> [dwell=<ms>] [step=<1..10>] [lock|scan] [crc] [hits=<N>] [hold=<ms>]");
     stream_emit_info(cfg, "          sweep <stop|resume> | start | stop | status | clear | help");
 }

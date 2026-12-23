@@ -96,8 +96,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--hold", type=int, default=0, help="Auto-resume sweep after N ms of silence while locked (0=stay locked)")
 
     sync_group = p.add_mutually_exclusive_group()
-    sync_group.add_argument("--sync", type=str, help="4B/5B sync word in raw Telink register order (8 or 10 hex)")
-    sync_group.add_argument("--sync-msb", type=str, help="4B/5B sync word in MSB-first wire order (8 or 10 hex)")
+    sync_group.add_argument("--sync", type=str, help="2-5B sync word in raw Telink register order (4, 6, 8, or 10 hex)")
+    sync_group.add_argument("--sync-msb", type=str, help="2-5B sync word in MSB-first wire order (4, 6, 8, or 10 hex)")
+
+    p.add_argument("--mode", choices=["telink", "nordic", "esb"], help="Radio preset (sets pn/preamble/len defaults)")
+    p.add_argument("--preamble", type=int, help="Preamble length in bytes (1..16; default 4, Nordic 1)")
+    p.add_argument(
+        "--promisc",
+        nargs="?",
+        const="aa",
+        choices=["aa", "55"],
+        help="Promiscuous Nordic capture preset (2B AAAA/5555 sync + raw:48; combine with --prefix)",
+    )
+    p.add_argument("--prefix", type=str, help="Optional 1-2 byte MSB hex address prefix for --promisc (e.g. C2 or E7E7)")
 
     p.add_argument(
         "--len",
@@ -105,7 +116,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=str,
         help="Framing mode: var, hdr1, hdr1:<1..240>, or raw:<1..240>",
     )
-    p.add_argument("--thresh", type=int, help="Correlator threshold bits (16..40)")
+    p.add_argument("--thresh", type=int, help="Correlator threshold bits (8..40)")
     p.add_argument("--pn", choices=["on", "off"], help="Hardware whitening (default: off)")
     p.add_argument("--fmt", choices=["json", "text"], help="Output format (default: json)")
     p.add_argument("--clear", action="store_true", help="Reset counters and timestamp origin")
@@ -126,6 +137,14 @@ def main(argv=None) -> int:
     cmds = []
     if args.fmt:
         cmds.append(f"fmt {args.fmt}")
+    if args.mode:
+        cmds.append(f"mode {args.mode}")
+    elif args.promisc:
+        cmds.append("mode nordic")
+    if args.preamble is not None:
+        if not (1 <= args.preamble <= 16):
+            parser.error("--preamble must be 1..16")
+        cmds.append(f"preamble {args.preamble}")
     if args.rate:
         cmds.append(f"rate {args.rate}")
     if args.ch is not None:
@@ -138,11 +157,28 @@ def main(argv=None) -> int:
         cmds.append(f"sync {args.sync}")
     elif args.sync_msb:
         cmds.append(f"sync msb {args.sync_msb}")
+    elif args.promisc:
+        lead = "AA" if args.promisc == "aa" else "55"
+        if args.prefix:
+            pref = args.prefix.strip().upper()
+            if pref.startswith("0X"):
+                pref = pref[2:]
+            if len(pref) not in (2, 4):
+                parser.error("--prefix must be 1 or 2 bytes (2 or 4 hex chars)")
+            try:
+                bytes.fromhex(pref)
+            except ValueError:
+                parser.error("--prefix must be valid hex")
+            cmds.append(f"sync msb {lead}{pref}")
+        else:
+            cmds.append(f"sync msb {lead}{lead}")
     if args.len_spec:
         try:
             cmds.append(parse_len_spec(args.len_spec))
         except ValueError as exc:
             parser.error(f"--len: {exc}")
+    elif args.promisc:
+        cmds.append("len raw 48")
     if args.thresh is not None:
         cmds.append(f"thresh {args.thresh}")
     if args.pn:
@@ -173,7 +209,9 @@ def main(argv=None) -> int:
             sw_parts.append(f"hold={args.hold}")
         if not args.no_start:
             cmds.append(" ".join(sw_parts))
-    elif not args.no_start and (args.rate or args.ch is not None or args.freq or args.sync or args.sync_msb):
+    elif not args.no_start and (
+        args.rate or args.ch is not None or args.freq or args.sync or args.sync_msb or args.promisc
+    ):
         cmds.append("start")
     elif not cmds:
         cmds.append("status")

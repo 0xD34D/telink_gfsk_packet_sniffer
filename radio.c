@@ -15,6 +15,7 @@ __attribute__((aligned(4))) static uint8_t rx_ring[RX_RING_SLOTS][RX_SLOT_SIZE];
 static uint32_t          rx_ts[RX_RING_SLOTS];
 static int16_t           rx_ch[RX_RING_SLOTS];
 static volatile int16_t  rx_active_ch = -1;
+static volatile uint8_t  rx_trx_off   = 0x45;
 static volatile uint8_t  rx_head  = 0;
 static volatile uint8_t  rx_tail  = 0;
 static volatile uint32_t rx_drops = 0;
@@ -66,9 +67,10 @@ void radio_init_idle(sniffer_cfg_t *cfg)
     cfg->active    = false;
     cfg->rate      = RATE_UNSET;
     cfg->ch        = -1;
-    cfg->sync_len  = 0;
-    cfg->thresh    = 0;
-    cfg->len_mode  = LEN_MODE_VAR;
+    cfg->sync_len     = 0;
+    cfg->thresh       = 0;
+    cfg->preamble_len = 4;
+    cfg->len_mode     = LEN_MODE_VAR;
     cfg->len_param = 64;
     cfg->pn        = false;
     cfg->fmt       = FMT_JSON;
@@ -92,7 +94,7 @@ bool radio_config_ready_for_sweep(const sniffer_cfg_t *cfg)
     if (cfg->rate == RATE_UNSET) {
         return false;
     }
-    if (cfg->sync_len != 4 && cfg->sync_len != 5) {
+    if (cfg->sync_len < 2 || cfg->sync_len > 5) {
         return false;
     }
     return true;
@@ -120,6 +122,17 @@ static RF_ModeTypeDef rate_to_sdk_mode(sniffer_rate_t rate)
     }
 }
 
+static inline void radio_arm_rx(void)
+{
+    write_reg8(0x800428, RF_TRX_MODE | BIT(0));
+    write_reg8(0x800f02, (uint8_t)(rx_trx_off | BIT(5)));
+}
+
+static uint8_t rate_to_trx_off(sniffer_rate_t rate)
+{
+    return (rate == RATE_2M) ? 0x44 : 0x45;
+}
+
 bool radio_apply_config(sniffer_cfg_t *cfg)
 {
     if (!radio_config_ready(cfg)) {
@@ -136,10 +149,16 @@ bool radio_apply_config(sniffer_cfg_t *cfg)
     if (!cfg->pn) {
         rf_pn_disable();
     }
-    rf_set_preamble_len(4);
+    uint8_t pre_len = cfg->preamble_len;
+    if (pre_len < 1 || pre_len > 16) {
+        pre_len = 4;
+        cfg->preamble_len = pre_len;
+    }
+    rf_set_preamble_len(pre_len);
 
+    rx_trx_off = rate_to_trx_off(cfg->rate);
     rf_trx_state_set(RF_MODE_RX, (signed char)(cfg->ch / 2));
-    write_reg8(0xf02, 0x45);
+    write_reg8(0xf02, rx_trx_off);
     rf_set_channel_500k(cfg->ch, 0);
 
     if (cfg->len_mode == LEN_MODE_HDR1 || cfg->len_mode == LEN_MODE_RAW) {
@@ -154,9 +173,9 @@ bool radio_apply_config(sniffer_cfg_t *cfg)
         write_reg8(0x406, (uint8_t)raw_len);
     }
 
-    /* Program 4-byte or 5-byte sync word in raw Telink register order (0x408..0x40C) */
+    /* Program 2..5 byte sync word in raw Telink register order (0x408..0x40C) */
     uint8_t thresh = cfg->thresh;
-    if (thresh < 16 || thresh > (uint8_t)(cfg->sync_len * 8)) {
+    if (thresh < 8 || thresh > (uint8_t)(cfg->sync_len * 8)) {
         thresh = (uint8_t)(cfg->sync_len * 8);
         cfg->thresh = thresh;
     }
@@ -179,7 +198,7 @@ bool radio_apply_config(sniffer_cfg_t *cfg)
 
     rf_irq_clr_src(FLD_RF_IRQ_ALL);
     rf_rx_finish_clear_flag();
-    rf_set_rxmode();
+    radio_arm_rx();
     sleep_us(200); /* PLL/VCO + AGC settle guard */
     rf_irq_clr_src(FLD_RF_IRQ_ALL);
     rf_rx_finish_clear_flag();
@@ -208,7 +227,7 @@ bool radio_retune_channel(sniffer_cfg_t *cfg, int16_t ch)
 
     rf_set_tx_rx_off();
     rf_trx_state_set(RF_MODE_RX, (signed char)(ch / 2));
-    write_reg8(0xf02, 0x45);
+    write_reg8(0xf02, rate_to_trx_off(cfg->rate));
     rf_set_channel_500k(ch, 0);
 
     cfg->ch      = ch;
@@ -221,7 +240,7 @@ bool radio_retune_channel(sniffer_cfg_t *cfg, int16_t ch)
 
     rf_irq_clr_src(FLD_RF_IRQ_ALL);
     rf_rx_finish_clear_flag();
-    rf_set_rxmode();
+    radio_arm_rx();
 
     /* Allow VCO/PLL and AGC to settle before enabling RX capture on new channel */
     sleep_us(200);
@@ -240,7 +259,7 @@ void radio_stop(sniffer_cfg_t *cfg)
     rf_irq_disable(FLD_RF_IRQ_RX);
     irq_disable_type(FLD_IRQ_ZB_RT_EN);
     rf_set_tx_rx_off();
-    write_reg8(0xf02, 0x45);
+    write_reg8(0xf02, rate_to_trx_off(cfg->rate));
     rf_irq_clr_src(FLD_RF_IRQ_ALL);
 
     rx_head      = 0;
@@ -278,7 +297,7 @@ _attribute_ram_code_sec_noinline_ void radio_irq_handler(void)
             rf_rx_buffer_reconfig((unsigned short)(uint32_t)rx_ring[next]);
         }
 
-        rf_set_rxmode();
+        radio_arm_rx();
     }
 }
 

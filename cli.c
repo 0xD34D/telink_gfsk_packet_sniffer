@@ -75,7 +75,7 @@ static bool parse_hex_bytes(const char *s, uint8_t *out, uint8_t *out_len)
         s += 2;
     }
     unsigned int slen = strlen(s);
-    if (slen != 8 && slen != 10) {
+    if (slen != 4 && slen != 6 && slen != 8 && slen != 10) {
         return false;
     }
     uint8_t nbytes = (uint8_t)(slen / 2);
@@ -197,13 +197,13 @@ static void dispatch_line(sniffer_cfg_t *cfg, char *line)
             msb_mode = true;
             hex_arg = argv[2];
         } else {
-            stream_emit_err(cfg, "Usage: sync [msb] <8 or 10 hex chars>");
+            stream_emit_err(cfg, "Usage: sync [msb] <4, 6, 8, or 10 hex chars>");
             return;
         }
         uint8_t raw[5];
         uint8_t slen = 0;
         if (!parse_hex_bytes(hex_arg, raw, &slen)) {
-            stream_emit_err(cfg, "Sync must be 8 (4B) or 10 (5B) hex chars");
+            stream_emit_err(cfg, "Sync must be 4 (2B), 6 (3B), 8 (4B), or 10 (5B) hex chars");
             return;
         }
         if (msb_mode) {
@@ -243,11 +243,40 @@ static void dispatch_line(sniffer_cfg_t *cfg, char *line)
             return;
         }
         apply_if_active(cfg);
+    } else if (streq_ci(cmd, "mode")) {
+        if (argc != 2) {
+            stream_emit_err(cfg, "Usage: mode <telink|nordic|esb>");
+            return;
+        }
+        if (streq_ci(argv[1], "telink")) {
+            cfg->pn           = false;
+            cfg->preamble_len = 4;
+        } else if (streq_ci(argv[1], "nordic")) {
+            cfg->pn           = false;
+            cfg->preamble_len = 1;
+        } else if (streq_ci(argv[1], "esb")) {
+            cfg->pn           = false;
+            cfg->preamble_len = 1;
+            cfg->len_mode     = LEN_MODE_VAR;
+            cfg->len_param    = 0;
+        } else {
+            stream_emit_err(cfg, "Usage: mode <telink|nordic|esb>");
+            return;
+        }
+        apply_if_active(cfg);
+    } else if (streq_ci(cmd, "preamble")) {
+        uint32_t pl = 0;
+        if (argc != 2 || !parse_uint(argv[1], &pl) || pl < 1 || pl > 16) {
+            stream_emit_err(cfg, "Usage: preamble <1..16>");
+            return;
+        }
+        cfg->preamble_len = (uint8_t)pl;
+        apply_if_active(cfg);
     } else if (streq_ci(cmd, "thresh")) {
         uint32_t t = 0;
-        uint32_t max_t = (cfg->sync_len == 4 || cfg->sync_len == 5) ? (uint32_t)(cfg->sync_len * 8) : 40;
-        if (argc != 2 || !parse_uint(argv[1], &t) || t < 16 || t > max_t) {
-            stream_emit_err(cfg, "Usage: thresh <16..40> (<= sync bits)");
+        uint32_t max_t = (cfg->sync_len >= 2 && cfg->sync_len <= 5) ? (uint32_t)(cfg->sync_len * 8) : 40;
+        if (argc != 2 || !parse_uint(argv[1], &t) || t < 8 || t > max_t) {
+            stream_emit_err(cfg, "Usage: thresh <8..40> (<= sync bits)");
             return;
         }
         cfg->thresh = (uint8_t)t;

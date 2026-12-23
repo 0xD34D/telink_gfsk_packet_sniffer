@@ -58,11 +58,13 @@ This produces `gfsk_sniffer.bin` (and `gfsk_sniffer.elf`).
 | `rate <250k\|500k\|1m\|2m>` | Set GFSK data rate |
 | `ch <0..160>` | Set channel in 0.5 MHz steps (`2400.0 + ch * 0.5 MHz`) |
 | `freq <2400..2480[.0\|.5]>` | Set center frequency in MHz |
-| `sync [msb] <8 or 10 hex>` | Set 4-byte or 5-byte sync word (raw Telink register order by default; `msb` reverses bytes and bits) |
+| `sync [msb] <4\|6\|8\|10 hex>` | Set 2–5 byte sync word (raw Telink register order by default; `msb` reverses bytes and bits) |
+| `mode <telink\|nordic\|esb>` | Preset shortcut (`telink`: `pn off`, `preamble 4`; `nordic`: `pn off`, `preamble 1`; `esb`: `pn off`, `preamble 1`, `len var`) |
+| `preamble <1..16>` | Set preamble length in bytes (default `4`; `1` for Nordic) |
 | `len var` | Hardware variable-length TPLL/ESB mode (default) |
 | `len hdr1 [1..240]` | 1-byte length-prefixed capture trimmed to `frame[0] + 3` (default max 64) |
 | `len raw <1..240>` | Fixed-length raw ShockBurst capture |
-| `thresh <16..40>` | Correlator match threshold bits (auto-set to `sync_len * 8` when `sync` changes) |
+| `thresh <8..40>` | Correlator match threshold bits (auto-set to `sync_len * 8` when `sync` changes) |
 | `pn <on\|off>` | Toggle hardware whitening (default `off`) |
 | `fmt <json\|text>` | Select output format (default `json`) |
 | `sweep <s_ch> <e_ch> [opts]` | Sweep channels `s_ch..e_ch` (`dwell=<ms>`, `step=<1..10>`, `lock\|scan`, `crc`, `hits=<N>`, `hold=<ms>`) |
@@ -110,4 +112,14 @@ python3 scripts/decoders/bitrep_decode.py --rep 5 --offset 40 --bytes 26 --out h
 # 4. Sweep channels 0..160 (100 ms/ch) and lock onto traffic after peak-RSSI crosstalk refinement
 python3 scripts/sniffer_ctl.py -p /dev/ttyACM0 \
     --rate 500k --sync A5A5A5A5A5 --len raw:180 --sweep 0:160 --dwell 100 --lock
+
+# 5. Sniff Nordic ESB packets on Ch 40 (2440 MHz) with known 5-byte MSB-first address
+python3 scripts/sniffer_ctl.py -p /dev/ttyACM0 \
+    --mode esb --rate 1m --freq 2440 --sync-msb E7E7E7E7E7 --len raw:42 \
+  | python3 scripts/decoders/nordic_sb_decode.py --addr E7E7E7E7E7 --valid-crc
+
+# 6. Promiscuously hunt unknown Nordic ESB addresses (optional --prefix C2 to cut noise)
+python3 scripts/sniffer_ctl.py -p /dev/ttyACM0 \
+    --promisc aa --prefix C2 --rate 2m --freq 2440 \
+  | python3 scripts/decoders/nordic_sb_decode.py --promisc --sync-prefix C2 --valid-crc
 ```
