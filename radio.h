@@ -39,6 +39,7 @@ typedef struct {
 } sniffer_cfg_t;
 
 typedef struct {
+    int16_t  ch;
     uint32_t ts_us;
     uint32_t dt_us;
     int8_t   rssi;
@@ -49,7 +50,9 @@ typedef struct {
 
 void radio_init_idle(sniffer_cfg_t *cfg);
 bool radio_config_ready(const sniffer_cfg_t *cfg);
+bool radio_config_ready_for_sweep(const sniffer_cfg_t *cfg);
 bool radio_apply_config(sniffer_cfg_t *cfg);
+bool radio_retune_channel(sniffer_cfg_t *cfg, int16_t ch);
 void radio_stop(sniffer_cfg_t *cfg);
 void radio_irq_handler(void);
 bool radio_pop_packet(const sniffer_cfg_t *cfg, sniffer_pkt_t *out);

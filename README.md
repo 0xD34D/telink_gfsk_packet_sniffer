@@ -33,7 +33,8 @@ The firmware performs zero protocol-specific parsing on-chip: it configures the 
 |---|---|
 | `board.h` / `board.c` | GPIO pinout (`PB4`/`PD3` LEDs, `PB1` TX / `PA0` RX), 921600-baud UART DMA RX/TX init |
 | `radio.h` / `radio.c` | Runtime PHY tuning, 8-slot circular RX DMA ring buffer, RAM-resident `radio_irq_handler()`, lock-free `radio_pop_packet()` |
-| `stream.h` / `stream.c` | JSONL (default) and plain-text `cfg`/`pkt`/`info`/`err` encoders |
+| `stream.h` / `stream.c` | JSONL (default) and plain-text `cfg`/`pkt`/`sweep`/`info`/`err` encoders |
+| `sweep.h` / `sweep.c` | Channel sweep state machine with VCO/PLL settle and peak-RSSI adjacent-channel crosstalk refinement |
 | `cli.h` / `cli.c` | Line-buffered UART command parser |
 | `printf_uart.h` / `printf_uart.c` | Ping-pong DMA UART transmitter (`640 B` max line) |
 | `main.c` | Entry point, `irq_handler()` dispatch, main polling loop |
@@ -64,6 +65,8 @@ This produces `gfsk_sniffer.bin` (and `gfsk_sniffer.elf`).
 | `thresh <16..40>` | Correlator match threshold bits (auto-set to `sync_len * 8` when `sync` changes) |
 | `pn <on\|off>` | Toggle hardware whitening (default `off`) |
 | `fmt <json\|text>` | Select output format (default `json`) |
+| `sweep <s_ch> <e_ch> [opts]` | Sweep channels `s_ch..e_ch` (`dwell=<ms>`, `step=<1..10>`, `lock\|scan`, `crc`, `hits=<N>`, `hold=<ms>`) |
+| `sweep <stop\|resume>` | Stop sweeping (stay on current channel) or unlock and resume sweeping |
 | `start` / `stop` | Arm passive RX (requires `rate`, `ch`/`freq`, and `sync`) / power radio down |
 | `status` | Emit current `cfg` record (including `drops`) |
 | `clear` | Reset packet counter, `drops` counter, and timestamp origin |
@@ -103,4 +106,8 @@ python3 scripts/sniffer_ctl.py -p /dev/ttyACM0 \
 
 # 3. Replay a saved capture offline
 python3 scripts/decoders/bitrep_decode.py --rep 5 --offset 40 --bytes 26 --out hex raw_capture.jsonl
+
+# 4. Sweep channels 0..160 (100 ms/ch) and lock onto traffic after peak-RSSI crosstalk refinement
+python3 scripts/sniffer_ctl.py -p /dev/ttyACM0 \
+    --rate 500k --sync A5A5A5A5A5 --len raw:180 --sweep 0:160 --dwell 100 --lock
 ```

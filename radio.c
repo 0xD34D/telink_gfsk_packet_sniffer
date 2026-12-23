@@ -13,6 +13,8 @@
 
 __attribute__((aligned(4))) static uint8_t rx_ring[RX_RING_SLOTS][RX_SLOT_SIZE];
 static uint32_t          rx_ts[RX_RING_SLOTS];
+static int16_t           rx_ch[RX_RING_SLOTS];
+static volatile int16_t  rx_active_ch = -1;
 static volatile uint8_t  rx_head  = 0;
 static volatile uint8_t  rx_tail  = 0;
 static volatile uint32_t rx_drops = 0;
@@ -85,15 +87,23 @@ void radio_init_idle(sniffer_cfg_t *cfg)
     pkt_count    = 0;
 }
 
-bool radio_config_ready(const sniffer_cfg_t *cfg)
+bool radio_config_ready_for_sweep(const sniffer_cfg_t *cfg)
 {
     if (cfg->rate == RATE_UNSET) {
         return false;
     }
-    if (cfg->ch < 0 || cfg->ch > SNIFFER_MAX_CH) {
+    if (cfg->sync_len != 4 && cfg->sync_len != 5) {
         return false;
     }
-    if (cfg->sync_len != 4 && cfg->sync_len != 5) {
+    return true;
+}
+
+bool radio_config_ready(const sniffer_cfg_t *cfg)
+{
+    if (!radio_config_ready_for_sweep(cfg)) {
+        return false;
+    }
+    if (cfg->ch < 0 || cfg->ch > SNIFFER_MAX_CH) {
         return false;
     }
     return true;
@@ -159,6 +169,7 @@ bool radio_apply_config(sniffer_cfg_t *cfg)
     write_reg8(0x407, 0x01); /* Enable Pipe 0 only */
 
     /* Reset circular DMA ring and arm passive RX */
+    rx_active_ch = cfg->ch;
     rx_head = 0;
     rx_tail = 0;
     rx_ring[0][0] = 0;
@@ -168,12 +179,59 @@ bool radio_apply_config(sniffer_cfg_t *cfg)
 
     rf_irq_clr_src(FLD_RF_IRQ_ALL);
     rf_rx_finish_clear_flag();
+    rf_set_rxmode();
+    sleep_us(200); /* PLL/VCO + AGC settle guard */
+    rf_irq_clr_src(FLD_RF_IRQ_ALL);
+    rf_rx_finish_clear_flag();
+    rx_ring[0][0] = 0;
+    rx_ring[0][1] = 0;
     rf_irq_enable(FLD_RF_IRQ_RX);
     irq_enable_type(FLD_IRQ_ZB_RT_EN);
-    rf_set_rxmode();
 
     cfg->active  = true;
     have_last_rx = false;
+    return true;
+}
+
+bool radio_retune_channel(sniffer_cfg_t *cfg, int16_t ch)
+{
+    if (ch < 0 || ch > SNIFFER_MAX_CH) {
+        return false;
+    }
+    if (!cfg->active) {
+        cfg->ch = ch;
+        return radio_apply_config(cfg);
+    }
+
+    rf_irq_disable(FLD_RF_IRQ_RX);
+    irq_disable_type(FLD_IRQ_ZB_RT_EN);
+
+    rf_set_tx_rx_off();
+    rf_trx_state_set(RF_MODE_RX, (signed char)(ch / 2));
+    write_reg8(0xf02, 0x45);
+    rf_set_channel_500k(ch, 0);
+
+    cfg->ch      = ch;
+    rx_active_ch = ch;
+    rx_head      = 0;
+    rx_tail      = 0;
+    rx_ring[0][0] = 0;
+    rx_ring[0][1] = 0;
+    rf_rx_buffer_reconfig((unsigned short)(uint32_t)rx_ring[0]);
+
+    rf_irq_clr_src(FLD_RF_IRQ_ALL);
+    rf_rx_finish_clear_flag();
+    rf_set_rxmode();
+
+    /* Allow VCO/PLL and AGC to settle before enabling RX capture on new channel */
+    sleep_us(200);
+    rf_irq_clr_src(FLD_RF_IRQ_ALL);
+    rf_rx_finish_clear_flag();
+    rx_ring[0][0] = 0;
+    rx_ring[0][1] = 0;
+
+    rf_irq_enable(FLD_RF_IRQ_RX);
+    irq_enable_type(FLD_IRQ_ZB_RT_EN);
     return true;
 }
 
@@ -213,6 +271,7 @@ _attribute_ram_code_sec_noinline_ void radio_irq_handler(void)
             rf_rx_buffer_reconfig((unsigned short)(uint32_t)rx_ring[head]);
         } else {
             rx_ts[head] = clock_time();
+            rx_ch[head] = rx_active_ch;
             rx_head = next;
             rx_ring[next][0] = 0;
             rx_ring[next][1] = 0;
@@ -232,6 +291,7 @@ bool radio_pop_packet(const sniffer_cfg_t *cfg, sniffer_pkt_t *out)
 
     const uint8_t *buf = rx_ring[tail];
     uint32_t tick = rx_ts[tail];
+    out->ch = rx_ch[tail];
 
     uint32_t dma_len = (uint32_t)buf[0] | ((uint32_t)buf[1] << 8);
     if (dma_len < 4 || (dma_len + 4) > RX_SLOT_SIZE) {

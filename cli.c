@@ -5,11 +5,12 @@
 #include "cli.h"
 #include "board.h"
 #include "stream.h"
+#include "sweep.h"
 #include "types.h"
 #include <string.h>
 
-#define CLI_BUF_LEN 96
-#define CLI_MAX_ARGS 6
+#define CLI_BUF_LEN 120
+#define CLI_MAX_ARGS 10
 
 static char    cli_buf[CLI_BUF_LEN];
 static uint8_t cli_idx = 0;
@@ -29,6 +30,18 @@ static bool streq_ci(const char *a, const char *b)
         b++;
     }
     return (*a == '\0' && *b == '\0');
+}
+
+static bool starts_with_ci(const char *s, const char *prefix)
+{
+    while (*prefix) {
+        if (to_lower(*s) != to_lower(*prefix)) {
+            return false;
+        }
+        s++;
+        prefix++;
+    }
+    return true;
 }
 
 static bool parse_uint(const char *s, uint32_t *out)
@@ -163,6 +176,7 @@ static void dispatch_line(sniffer_cfg_t *cfg, char *line)
             stream_emit_err(cfg, "Usage: ch <0..160>");
             return;
         }
+        sweep_stop(cfg, true);
         cfg->ch = (int16_t)ch;
         apply_if_active(cfg);
     } else if (streq_ci(cmd, "freq")) {
@@ -171,6 +185,7 @@ static void dispatch_line(sniffer_cfg_t *cfg, char *line)
             stream_emit_err(cfg, "Usage: freq <2400..2480[.0|.5]>");
             return;
         }
+        sweep_stop(cfg, true);
         cfg->ch = ch;
         apply_if_active(cfg);
     } else if (streq_ci(cmd, "sync")) {
@@ -265,7 +280,66 @@ static void dispatch_line(sniffer_cfg_t *cfg, char *line)
             return;
         }
         stream_emit_cfg(cfg);
+    } else if (streq_ci(cmd, "sweep")) {
+        if (argc == 2 && streq_ci(argv[1], "stop")) {
+            sweep_stop(cfg, true);
+            return;
+        }
+        if (argc == 2 && streq_ci(argv[1], "resume")) {
+            if (!sweep_resume(cfg)) {
+                stream_emit_err(cfg, "Sweep is not currently locked");
+            }
+            return;
+        }
+        if (argc < 3) {
+            stream_emit_err(cfg, "Usage: sweep <start_ch> <end_ch> [dwell=<ms>] [step=<1..10>] [lock|scan] [crc] [hits=<N>] [hold=<ms>]");
+            return;
+        }
+        uint32_t s_ch = 0, e_ch = 0;
+        if (!parse_uint(argv[1], &s_ch) || !parse_uint(argv[2], &e_ch) ||
+            s_ch > SNIFFER_MAX_CH || e_ch > SNIFFER_MAX_CH || s_ch > e_ch) {
+            stream_emit_err(cfg, "Invalid sweep range (0 <= start_ch <= end_ch <= 160)");
+            return;
+        }
+        sweep_cfg_t scfg;
+        scfg.start_ch        = (int16_t)s_ch;
+        scfg.end_ch          = (int16_t)e_ch;
+        scfg.dwell_ms        = 100;
+        scfg.step            = 1;
+        scfg.lock_on_traffic = false;
+        scfg.crc_only        = false;
+        scfg.min_hits        = 1;
+        scfg.hold_ms         = 0;
+
+        for (int i = 3; i < argc; i++) {
+            const char *a = argv[i];
+            uint32_t val = 0;
+            if (streq_ci(a, "lock")) {
+                scfg.lock_on_traffic = true;
+            } else if (streq_ci(a, "scan")) {
+                scfg.lock_on_traffic = false;
+            } else if (streq_ci(a, "crc")) {
+                scfg.crc_only = true;
+            } else if (starts_with_ci(a, "dwell=") && parse_uint(a + 6, &val) && val >= 5 && val <= 60000) {
+                scfg.dwell_ms = (uint16_t)val;
+            } else if (starts_with_ci(a, "step=") && parse_uint(a + 5, &val) && val >= 1 && val <= 10) {
+                scfg.step = (uint8_t)val;
+            } else if (starts_with_ci(a, "hits=") && parse_uint(a + 5, &val) && val >= 1 && val <= 1000) {
+                scfg.min_hits = (uint16_t)val;
+            } else if (starts_with_ci(a, "hold=") && parse_uint(a + 5, &val) && val <= 60000) {
+                scfg.hold_ms = val;
+            } else {
+                stream_emit_err(cfg, "Unknown or invalid sweep option");
+                return;
+            }
+        }
+        if (!radio_config_ready_for_sweep(cfg)) {
+            stream_emit_err(cfg, "Configure rate and sync before sweep");
+            return;
+        }
+        sweep_start(cfg, &scfg);
     } else if (streq_ci(cmd, "start")) {
+        sweep_stop(cfg, false);
         if (!radio_config_ready(cfg)) {
             stream_emit_err(cfg, "Configure rate, ch/freq, and sync before start");
             return;
@@ -273,6 +347,7 @@ static void dispatch_line(sniffer_cfg_t *cfg, char *line)
         radio_apply_config(cfg);
         stream_emit_cfg(cfg);
     } else if (streq_ci(cmd, "stop")) {
+        sweep_stop(cfg, true);
         radio_stop(cfg);
         stream_emit_cfg(cfg);
     } else if (streq_ci(cmd, "status")) {

@@ -133,7 +133,9 @@ void stream_emit_pkt(const sniffer_cfg_t *cfg, const sniffer_pkt_t *pkt)
     unsigned int pos = 0;
 
     if (cfg->fmt == FMT_JSON) {
-        pos = append_str(line, pos, cap, "{\"type\":\"pkt\",\"ts_us\":");
+        pos = append_str(line, pos, cap, "{\"type\":\"pkt\",\"ch\":");
+        pos = append_int(line, pos, cap, (int32_t)pkt->ch);
+        pos = append_str(line, pos, cap, ",\"ts_us\":");
         pos = append_uint(line, pos, cap, pkt->ts_us);
         pos = append_str(line, pos, cap, ",\"dt_us\":");
         pos = append_uint(line, pos, cap, pkt->dt_us);
@@ -164,6 +166,42 @@ void stream_emit_pkt(const sniffer_cfg_t *cfg, const sniffer_pkt_t *pkt)
     uart_write_line(line, pos);
 }
 
+void stream_emit_sweep(const sniffer_cfg_t *cfg, const char *state,
+                       int16_t ch, int16_t aux_ch, int8_t rssi, uint16_t hits)
+{
+    int mhz_int  = (ch >= 0) ? (2400 + (ch / 2)) : 0;
+    int mhz_frac = (ch >= 0 && (ch & 1)) ? 5 : 0;
+
+    if (cfg->fmt == FMT_JSON) {
+        if (strcmp(state, "locked") == 0 || strcmp(state, "refining") == 0) {
+            printf("{\"type\":\"sweep\",\"state\":\"%s\",\"ch\":%d,\"freq_mhz\":%d.%d,"
+                   "\"initial_ch\":%d,\"rssi\":%d,\"hits\":%u}\n",
+                   state, (int)ch, mhz_int, mhz_frac,
+                   (int)aux_ch, (int)rssi, (unsigned)hits);
+        } else if (strcmp(state, "started") == 0) {
+            printf("{\"type\":\"sweep\",\"state\":\"started\",\"start_ch\":%d,\"end_ch\":%d}\n",
+                   (int)ch, (int)aux_ch);
+        } else if (ch >= 0) {
+            printf("{\"type\":\"sweep\",\"state\":\"%s\",\"ch\":%d,\"freq_mhz\":%d.%d}\n",
+                   state, (int)ch, mhz_int, mhz_frac);
+        } else {
+            printf("{\"type\":\"sweep\",\"state\":\"%s\"}\n", state);
+        }
+    } else {
+        if (strcmp(state, "locked") == 0 || strcmp(state, "refining") == 0) {
+            printf("# SWEEP state=%s ch=%d freq=%d.%d initial_ch=%d rssi=%d hits=%u\n",
+                   state, (int)ch, mhz_int, mhz_frac,
+                   (int)aux_ch, (int)rssi, (unsigned)hits);
+        } else if (strcmp(state, "started") == 0) {
+            printf("# SWEEP state=started start_ch=%d end_ch=%d\n", (int)ch, (int)aux_ch);
+        } else if (ch >= 0) {
+            printf("# SWEEP state=%s ch=%d freq=%d.%d\n", state, (int)ch, mhz_int, mhz_frac);
+        } else {
+            printf("# SWEEP state=%s\n", state);
+        }
+    }
+}
+
 void stream_emit_info(const sniffer_cfg_t *cfg, const char *msg)
 {
     if (cfg->fmt == FMT_JSON) {
@@ -187,5 +225,6 @@ void stream_emit_help(const sniffer_cfg_t *cfg)
     stream_emit_info(cfg, "Commands: rate <250k|500k|1m|2m> | ch <0..160> | freq <2400..2480[.5]>");
     stream_emit_info(cfg, "          sync [msb] <8|10 hex> | len <var|hdr1 [max]|raw <1..240>>");
     stream_emit_info(cfg, "          thresh <16..40> | pn <on|off> | fmt <json|text>");
-    stream_emit_info(cfg, "          start | stop | status | clear | help");
+    stream_emit_info(cfg, "          sweep <s_ch> <e_ch> [dwell=<ms>] [step=<1..10>] [lock|scan] [crc] [hits=<N>] [hold=<ms>]");
+    stream_emit_info(cfg, "          sweep <stop|resume> | start | stop | status | clear | help");
 }

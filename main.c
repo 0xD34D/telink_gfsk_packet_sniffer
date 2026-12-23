@@ -6,6 +6,7 @@
 #include "board.h"
 #include "radio.h"
 #include "stream.h"
+#include "sweep.h"
 #include "cli.h"
 
 _attribute_ram_code_sec_noinline_ void irq_handler(void)
@@ -26,6 +27,7 @@ int main(void)
 
     sniffer_cfg_t cfg;
     radio_init_idle(&cfg);
+    sweep_init();
     cli_init();
     irq_enable();
 
@@ -38,10 +40,12 @@ int main(void)
     while (1) {
         wd_clear();
         cli_poll(&cfg);
+        sweep_poll(&cfg);
 
         while (cfg.active && radio_pop_packet(&cfg, &pkt)) {
             board_led_green(true);
             stream_emit_pkt(&cfg, &pkt);
+            sweep_on_packet(&cfg, &pkt);
             board_led_green(false);
             cli_poll(&cfg);
         }

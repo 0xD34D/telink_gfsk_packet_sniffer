@@ -40,6 +40,18 @@ def parse_len_spec(spec: str) -> str:
     raise ValueError("expected var, hdr1, hdr1:<1..240>, or raw:<1..240>")
 
 
+def parse_sweep_spec(spec: str) -> tuple:
+    """Parse --sweep <start:end> (or start-end) into (start_ch, end_ch)."""
+    sep = ":" if ":" in spec else "-"
+    parts = spec.strip().split(sep)
+    if len(parts) != 2:
+        raise ValueError("expected <start>:<end> (e.g. 0:160)")
+    s_ch, e_ch = int(parts[0]), int(parts[1])
+    if not (0 <= s_ch <= e_ch <= 160):
+        raise ValueError("channels must satisfy 0 <= start <= end <= 160")
+    return s_ch, e_ch
+
+
 def classify_line(line: str) -> str:
     """Return 'stream' for cfg/pkt lines, 'meta' for info/err/other lines."""
     if line.startswith("{"):
@@ -74,6 +86,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     freq_group = p.add_mutually_exclusive_group()
     freq_group.add_argument("--ch", type=int, help="RF channel 0..160 (2400.0 + ch*0.5 MHz)")
     freq_group.add_argument("--freq", type=str, help="RF frequency 2400..2480[.0|.5] MHz")
+    freq_group.add_argument("--sweep", type=str, help="Sweep channel range <start:end> (0..160)")
+
+    p.add_argument("--dwell", type=int, default=100, help="Sweep dwell per channel in ms (5..60000, default: 100)")
+    p.add_argument("--step", type=int, default=1, help="Sweep channel step (1..10, default: 1 = 0.5 MHz)")
+    p.add_argument("--lock", action="store_true", help="Lock onto traffic with adjacent-channel peak-RSSI refinement")
+    p.add_argument("--crc-only", action="store_true", help="Only trigger sweep lock on HW-CRC-valid packets")
+    p.add_argument("--hits", type=int, default=1, help="Minimum hits on a channel to trigger lock (default: 1)")
+    p.add_argument("--hold", type=int, default=0, help="Auto-resume sweep after N ms of silence while locked (0=stay locked)")
 
     sync_group = p.add_mutually_exclusive_group()
     sync_group.add_argument("--sync", type=str, help="4B/5B sync word in raw Telink register order (8 or 10 hex)")
@@ -129,7 +149,31 @@ def main(argv=None) -> int:
         cmds.append(f"pn {args.pn}")
     if args.clear:
         cmds.append("clear")
-    if not args.no_start and (args.rate or args.ch is not None or args.freq or args.sync or args.sync_msb):
+
+    if args.sweep:
+        try:
+            s_ch, e_ch = parse_sweep_spec(args.sweep)
+        except ValueError as exc:
+            parser.error(f"--sweep: {exc}")
+        if not (5 <= args.dwell <= 60000):
+            parser.error("--dwell must be 5..60000 ms")
+        if not (1 <= args.step <= 10):
+            parser.error("--step must be 1..10")
+        if not (1 <= args.hits <= 1000):
+            parser.error("--hits must be 1..1000")
+        if not (0 <= args.hold <= 60000):
+            parser.error("--hold must be 0..60000 ms")
+        sw_parts = [f"sweep {s_ch} {e_ch}", f"dwell={args.dwell}", f"step={args.step}"]
+        sw_parts.append("lock" if args.lock else "scan")
+        if args.crc_only:
+            sw_parts.append("crc")
+        if args.hits != 1:
+            sw_parts.append(f"hits={args.hits}")
+        if args.hold > 0:
+            sw_parts.append(f"hold={args.hold}")
+        if not args.no_start:
+            cmds.append(" ".join(sw_parts))
+    elif not args.no_start and (args.rate or args.ch is not None or args.freq or args.sync or args.sync_msb):
         cmds.append("start")
     elif not cmds:
         cmds.append("status")

@@ -25,7 +25,7 @@ LDFLAGS = -T $(SDK_PLATFORM)/project/tlsr_tc32/$(CHIP)/boot.link \
 LIBS = $(SDK_CHIP)/drivers/lib/libdriver.a
 
 DRIVER_OBJS = bsp.o analog.o clock.o gpio.o uart.o timer.o flash.o watchdog.o string.o
-APP_OBJS = printf_uart.o board.o radio.o stream.o cli.o main.o
+APP_OBJS = printf_uart.o board.o radio.o stream.o sweep.o cli.o main.o
 
 OBJS = cstartup_flash.o div_mod.o $(DRIVER_OBJS) $(APP_OBJS)
 
@@ -78,10 +78,13 @@ radio.o: radio.c radio.h
 stream.o: stream.c stream.h radio.h printf_uart.h
 	$(CC) $(CFLAGS) -c -o $@ $<
 
-cli.o: cli.c cli.h board.h radio.h stream.h
+sweep.o: sweep.c sweep.h radio.h stream.h
 	$(CC) $(CFLAGS) -c -o $@ $<
 
-main.o: main.c board.h radio.h stream.h cli.h
+cli.o: cli.c cli.h board.h radio.h stream.h sweep.h
+	$(CC) $(CFLAGS) -c -o $@ $<
+
+main.o: main.c board.h radio.h stream.h sweep.h cli.h
 	$(CC) $(CFLAGS) -c -o $@ $<
 
 $(TARGET).elf: $(OBJS)

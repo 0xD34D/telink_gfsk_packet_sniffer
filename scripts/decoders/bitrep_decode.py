@@ -80,6 +80,7 @@ def parse_input_line(line: str) -> Optional[dict]:
         if obj.get("type") != "pkt" or "hex" not in obj:
             return None
         return {
+            "ch": obj.get("ch"),
             "ts_us": obj.get("ts_us", 0),
             "dt_us": obj.get("dt_us", 0),
             "rssi": obj.get("rssi", 0),
@@ -162,6 +163,10 @@ def main(argv=None) -> int:
                 out_obj = {
                     "type": "decoded",
                     "rep": args.rep,
+                }
+                if rec.get("ch") is not None:
+                    out_obj["ch"] = rec["ch"]
+                out_obj.update({
                     "ts_us": rec["ts_us"],
                     "dt_us": rec["dt_us"],
                     "rssi": rec["rssi"],
@@ -170,7 +175,7 @@ def main(argv=None) -> int:
                     "len": len(decoded),
                     "bit_errors": bit_errs,
                     "hex": hex_str,
-                }
+                })
                 sys.stdout.write(json.dumps(out_obj, separators=(",", ":")) + "\n")
             elif args.out == "hex":
                 sys.stdout.write(hex_str + "\n")
